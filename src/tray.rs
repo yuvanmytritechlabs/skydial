@@ -1,0 +1,167 @@
+//! Tray icon and menu. Menu events are forwarded as id strings over a channel.
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::win32::PinMode;
+
+pub const OPACITY_PRESETS: [u8; 7] = [0, 10, 25, 35, 50, 75, 100];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cmd {
+    ShowHide,
+    Pin(PinMode),
+    Opacity(u8),
+    ClickThrough,
+    Diagnostics,
+    Exit,
+}
+
+pub fn parse(id: &str) -> Option<Cmd> {
+    Some(match id {
+        "show_hide" => Cmd::ShowHide,
+        "pin_bottom" => Cmd::Pin(PinMode::DesktopBottom),
+        "pin_workerw" => Cmd::Pin(PinMode::DesktopWorkerW),
+        "pin_top" => Cmd::Pin(PinMode::OnTop),
+        "click_through" => Cmd::ClickThrough,
+        "diag" => Cmd::Diagnostics,
+        "exit" => Cmd::Exit,
+        _ => Cmd::Opacity(id.strip_prefix("op_")?.parse().ok().filter(|p| *p <= 100)?),
+    })
+}
+
+pub struct Tray {
+    _icon: TrayIcon,
+    pin: [(PinMode, CheckMenuItem); 3],
+    click_through: CheckMenuItem,
+}
+
+impl Tray {
+    /// Must be called on the main thread (inside eframe's creation closure).
+    pub fn new(
+        ctx: eframe::egui::Context,
+        initial: PinMode,
+    ) -> Result<(Tray, Receiver<String>), String> {
+        let (tx, rx) = channel();
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+            let _ = tx.send(e.id.0);
+            ctx.request_repaint();
+        })));
+        // Swallow icon click events so they do not pile up in the default queue.
+        TrayIconEvent::set_event_handler(Some(|_| {}));
+
+        let e = |r: Result<(), tray_icon::menu::Error>| r.map_err(|e| e.to_string());
+        let show = MenuItem::with_id("show_hide", "Show / Hide", true, None);
+        let pin = [
+            (PinMode::DesktopBottom, "pin_bottom", "Desktop (bottom)"),
+            (
+                PinMode::DesktopWorkerW,
+                "pin_workerw",
+                "Desktop (WorkerW, experimental)",
+            ),
+            (PinMode::OnTop, "pin_top", "Always on top"),
+        ]
+        .map(|(m, id, text)| {
+            (
+                m,
+                CheckMenuItem::with_id(id, text, true, m == initial, None),
+            )
+        });
+        let pin_menu = Submenu::new("Pin mode", true);
+        for (_, item) in &pin {
+            e(pin_menu.append(item))?;
+        }
+        let op_menu = Submenu::new("Opacity", true);
+        for p in OPACITY_PRESETS {
+            e(op_menu.append(&MenuItem::with_id(
+                format!("op_{p}"),
+                format!("{p}%"),
+                true,
+                None,
+            )))?;
+        }
+        let click_through =
+            CheckMenuItem::with_id("click_through", "Click-through", true, false, None);
+        let diag = MenuItem::with_id("diag", "Log diagnostics", true, None);
+        let exit = MenuItem::with_id("exit", "Exit", true, None);
+        let menu = Menu::new();
+        e(menu.append_items(&[
+            &show,
+            &pin_menu,
+            &op_menu,
+            &click_through,
+            &diag,
+            &PredefinedMenuItem::separator(),
+            &exit,
+        ]))?;
+
+        let icon = Icon::from_rgba(dial_rgba(), 32, 32).map_err(|e| e.to_string())?;
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_icon(icon)
+            .with_tooltip("SkyDial M0")
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok((
+            Tray {
+                _icon: tray,
+                pin,
+                click_through,
+            },
+            rx,
+        ))
+    }
+
+    /// Radio-style check marks for the pin items.
+    pub fn sync_pin(&self, mode: PinMode) {
+        for (m, item) in &self.pin {
+            item.set_checked(*m == mode);
+        }
+    }
+
+    pub fn click_through_checked(&self) -> bool {
+        self.click_through.is_checked()
+    }
+}
+
+/// 32x32 dial: ring, dark face, two hands.
+fn dial_rgba() -> Vec<u8> {
+    let mut px = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+            let r = (dx * dx + dy * dy).sqrt();
+            let hand = (x == 15 || x == 16) && (7..=16).contains(&y)
+                || (y == 15 || y == 16) && (15..=22).contains(&x);
+            let c: [u8; 4] = if r > 14.5 {
+                [0, 0, 0, 0]
+            } else if r > 12.0 {
+                [235, 240, 250, 255]
+            } else if hand {
+                [255, 170, 40, 255]
+            } else {
+                [25, 45, 90, 255]
+            };
+            px.extend_from_slice(&c);
+        }
+    }
+    px
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ids() {
+        assert_eq!(parse("op_35"), Some(Cmd::Opacity(35)));
+        assert_eq!(parse("op_101"), None);
+        assert_eq!(parse("op_x"), None);
+        assert_eq!(parse("pin_top"), Some(Cmd::Pin(PinMode::OnTop)));
+        assert_eq!(parse("nope"), None);
+        assert_eq!(dial_rgba().len(), 32 * 32 * 4);
+    }
+}
