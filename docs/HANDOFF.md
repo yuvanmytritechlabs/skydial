@@ -7,7 +7,7 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 - **M1 CLOSED** 2026-11-29: all manual checks pass (`a1b86ac`, focus fix `73921f7`).
 - **M2 CLOSED** 2026-11-29: all manual checks pass (`2a4557d`).
 - **M3 CLOSED** 2026-11-29: all manual checks pass (`34b5a0f`).
-- **M4: brief `docs/M4_BRIEF.md` written, awaiting user approval.**
+- **M4: implemented, validator PASS, committed. Waiting on user manual checks.** After that: project complete.
 
 ## Next steps
 1. Get the user's M1 manual results; on failures, send them to `implementer`, re-validate.
