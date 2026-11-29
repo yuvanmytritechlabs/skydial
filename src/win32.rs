@@ -32,7 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE,
     WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_STYLECHANGING,
-    WM_TIMECHANGE, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WM_TIMECHANGE, WM_WINDOWPOSCHANGING, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use windows::core::w;
@@ -63,6 +64,14 @@ static SHOW_MSG: OnceLock<u32> = OnceLock::new();
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const SUBCLASS_ID: usize = 0x534b_5944;
+/// Frame styles winit leaves on undecorated windows. Some old Intel GL drivers offset the
+/// presented surface by the style-derived frame, so the widget must not carry them.
+const FRAME_BITS: u32 =
+    WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0 | WS_THICKFRAME.0;
+
+fn popup_style(style: u32) -> u32 {
+    (style & !FRAME_BITS) | WS_POPUP.0
+}
 
 pub fn current_mode() -> PinMode {
     match MODE.load(Ordering::SeqCst) {
@@ -127,6 +136,11 @@ unsafe extern "system" fn subclass_proc(
                 unsafe {
                     (*ss).styleNew = ((*ss).styleNew | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
                 }
+            } else if !ss.is_null() && wparam.0 as i32 == GWL_STYLE.0 {
+                // SAFETY: as above.
+                unsafe {
+                    (*ss).styleNew = popup_style((*ss).styleNew);
+                }
             }
         }
         WM_NCDESTROY => {
@@ -184,6 +198,8 @@ pub fn init_window(hwnd: Hwnd, wake: Box<dyn Fn() + Send + Sync>) -> Result<Stri
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
         let ex = (ex | WS_EX_TOOLWINDOW.0) & !WS_EX_APPWINDOW.0;
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex as i32 as isize);
+        let st = popup_style(GetWindowLongPtrW(h, GWL_STYLE) as u32);
+        SetWindowLongPtrW(h, GWL_STYLE, st as i32 as isize);
         SetWindowPos(
             h,
             None,
