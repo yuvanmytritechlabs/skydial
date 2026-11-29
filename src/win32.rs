@@ -31,13 +31,6 @@ pub enum PinMode {
 }
 
 impl PinMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            PinMode::DesktopBottom => "Desktop (bottom)",
-            PinMode::DesktopWorkerW => "Desktop (WorkerW)",
-            PinMode::OnTop => "Always on top",
-        }
-    }
     fn to_u8(self) -> u8 {
         self as u8
     }

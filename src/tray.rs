@@ -13,6 +13,7 @@ pub const OPACITY_PRESETS: [u8; 7] = [0, 10, 25, 35, 50, 75, 100];
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd {
     ShowHide,
+    AddZone,
     Pin(PinMode),
     Opacity(u8),
     ClickThrough,
@@ -23,6 +24,7 @@ pub enum Cmd {
 pub fn parse(id: &str) -> Option<Cmd> {
     Some(match id {
         "show_hide" => Cmd::ShowHide,
+        "add_zone" => Cmd::AddZone,
         "pin_bottom" => Cmd::Pin(PinMode::DesktopBottom),
         "pin_workerw" => Cmd::Pin(PinMode::DesktopWorkerW),
         "pin_top" => Cmd::Pin(PinMode::OnTop),
@@ -55,6 +57,7 @@ impl Tray {
 
         let e = |r: Result<(), tray_icon::menu::Error>| r.map_err(|e| e.to_string());
         let show = MenuItem::with_id("show_hide", "Show / Hide", true, None);
+        let add = MenuItem::with_id("add_zone", "Add time zone", true, None);
         let pin = [
             (PinMode::DesktopBottom, "pin_bottom", "Desktop (bottom)"),
             (
@@ -90,6 +93,7 @@ impl Tray {
         let menu = Menu::new();
         e(menu.append_items(&[
             &show,
+            &add,
             &pin_menu,
             &op_menu,
             &click_through,
@@ -102,7 +106,7 @@ impl Tray {
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_icon(icon)
-            .with_tooltip("SkyDial M0")
+            .with_tooltip("SkyDial")
             .build()
             .map_err(|e| e.to_string())?;
         Ok((
@@ -161,6 +165,7 @@ mod tests {
         assert_eq!(parse("op_101"), None);
         assert_eq!(parse("op_x"), None);
         assert_eq!(parse("pin_top"), Some(Cmd::Pin(PinMode::OnTop)));
+        assert_eq!(parse("add_zone"), Some(Cmd::AddZone));
         assert_eq!(parse("nope"), None);
         assert_eq!(dial_rgba().len(), 32 * 32 * 4);
     }
