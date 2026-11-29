@@ -5,7 +5,7 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 ## Status
 - **M0 CLOSED** 2026-11-29: all manual checks pass on both builds. Decisions in `docs/DECISIONS.md` (glow; documented HWND_BOTTOM; WorkerW + wgpu removed in M2).
 - **M1 CLOSED** 2026-11-29: all manual checks pass (`a1b86ac`, focus fix `73921f7`).
-- **M2: brief `docs/M2_BRIEF.md` written, awaiting user approval.** Carry-overs below are folded into it.
+- **M2: implemented, validator PASS (fix round 1), committed `2a4557d`. Waiting on user manual checks** (see M2_BRIEF criterion 5 + reply in chat). Low: display-change clamp pulls partly-off widget fully on screen (could use `placement::restore`).
 
 ## Next steps
 1. Get the user's M1 manual results; on failures, send them to `implementer`, re-validate.
@@ -21,7 +21,7 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 
 ## Environment notes
 - crates.io is flaky; retry `cargo fetch`, then build `--offline`. No TLS/revocation changes.
-- Build: `cargo build --release` → `target/release/skydial.exe`. Log `skydial-m0.log` next to exe.
+- Build: `cargo build --release` → `target/release/skydial.exe`. Log `skydial.log` (errors only). Settings `%APPDATA%SkyDialsettings.toml`.
 
 ## Measurements
 - M1 release: exe 5.6 MB; working set 81.9 MB (private 46.2 MB); idle CPU flat. Target 60 MB → M4.
