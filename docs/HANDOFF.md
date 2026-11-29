@@ -4,7 +4,8 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 
 ## Status
 - Setup done: `.claude/agents/implementer.md` (sonnet), `validator.md` (opus), `CLAUDE.md`. User confirmed agents in `/agents` and accepted all default answers (see below).
-- **M0 (feasibility spike): implemented, validator PASS (round 2 of 3), committed `66284fe`. Waiting on the user's manual checks.** M0 is NOT closed until manual results are in and `docs/DECISIONS.md` is written.
+- **M0 CLOSED** 2026-11-29: all manual checks pass on both builds. Decisions in `docs/DECISIONS.md` (glow; documented HWND_BOTTOM; WorkerW + wgpu removed in M2).
+- **M1: brief `docs/M1_BRIEF.md` written, awaiting user approval.**
 - Brief: `docs/M0_BRIEF.md`.
 
 ## Next steps
