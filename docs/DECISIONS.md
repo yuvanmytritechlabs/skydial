@@ -18,3 +18,6 @@
 
 ## D3 — Click-through
 `WS_EX_TRANSPARENT` toggled via win32.rs; always toggleable from tray. C1 passed (stays transparent). Revisit the `WS_EX_LAYERED` note in M2.
+
+## D4 — Off-screen handling (M2, 2026-11-29)
+On start and after a drag, a position that leaves at least 40 px of the title row visible is kept, even if the widget is partly off the screen edge. Growth may only clamp the part that grew. When the display layout changes (WM_DISPLAYCHANGE), the widget is pulled fully back into the work area. The user was told about this difference and raised no objection.
