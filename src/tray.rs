@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-use crate::win32::PinMode;
+use crate::settings::{PinMode, TextColor, WindowSettings};
 
 pub const OPACITY_PRESETS: [u8; 7] = [0, 10, 25, 35, 50, 75, 100];
 
@@ -15,6 +15,8 @@ pub enum Cmd {
     ShowHide,
     AddZone,
     Pin(PinMode),
+    Lock,
+    Text(TextColor),
     Opacity(u8),
     ClickThrough,
     Diagnostics,
@@ -25,9 +27,11 @@ pub fn parse(id: &str) -> Option<Cmd> {
     Some(match id {
         "show_hide" => Cmd::ShowHide,
         "add_zone" => Cmd::AddZone,
-        "pin_bottom" => Cmd::Pin(PinMode::DesktopBottom),
-        "pin_workerw" => Cmd::Pin(PinMode::DesktopWorkerW),
+        "pin_desktop" => Cmd::Pin(PinMode::Desktop),
         "pin_top" => Cmd::Pin(PinMode::OnTop),
+        "lock" => Cmd::Lock,
+        "text_light" => Cmd::Text(TextColor::Light),
+        "text_dark" => Cmd::Text(TextColor::Dark),
         "click_through" => Cmd::ClickThrough,
         "diag" => Cmd::Diagnostics,
         "exit" => Cmd::Exit,
@@ -37,7 +41,9 @@ pub fn parse(id: &str) -> Option<Cmd> {
 
 pub struct Tray {
     _icon: TrayIcon,
-    pin: [(PinMode, CheckMenuItem); 3],
+    pin: [(PinMode, CheckMenuItem); 2],
+    text: [(TextColor, CheckMenuItem); 2],
+    lock: CheckMenuItem,
     click_through: CheckMenuItem,
 }
 
@@ -45,7 +51,7 @@ impl Tray {
     /// Must be called on the main thread (inside eframe's creation closure).
     pub fn new(
         ctx: eframe::egui::Context,
-        initial: PinMode,
+        initial: &WindowSettings,
     ) -> Result<(Tray, Receiver<String>), String> {
         let (tx, rx) = channel();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
@@ -59,20 +65,30 @@ impl Tray {
         let show = MenuItem::with_id("show_hide", "Show / Hide", true, None);
         let add = MenuItem::with_id("add_zone", "Add time zone", true, None);
         let pin = [
-            (PinMode::DesktopBottom, "pin_bottom", "Desktop (bottom)"),
-            (
-                PinMode::DesktopWorkerW,
-                "pin_workerw",
-                "Desktop (WorkerW, experimental)",
-            ),
+            (PinMode::Desktop, "pin_desktop", "Desktop"),
             (PinMode::OnTop, "pin_top", "Always on top"),
         ]
         .map(|(m, id, text)| {
             (
                 m,
-                CheckMenuItem::with_id(id, text, true, m == initial, None),
+                CheckMenuItem::with_id(id, text, true, m == initial.pin_mode, None),
             )
         });
+        let text = [
+            (TextColor::Light, "text_light", "Light"),
+            (TextColor::Dark, "text_dark", "Dark"),
+        ]
+        .map(|(c, id, label)| {
+            (
+                c,
+                CheckMenuItem::with_id(id, label, true, c == initial.text, None),
+            )
+        });
+        let text_menu = Submenu::new("Text colour", true);
+        for (_, item) in &text {
+            e(text_menu.append(item))?;
+        }
+        let lock = CheckMenuItem::with_id("lock", "Lock position", true, initial.locked, None);
         let pin_menu = Submenu::new("Pin mode", true);
         for (_, item) in &pin {
             e(pin_menu.append(item))?;
@@ -86,8 +102,13 @@ impl Tray {
                 None,
             )))?;
         }
-        let click_through =
-            CheckMenuItem::with_id("click_through", "Click-through", true, false, None);
+        let click_through = CheckMenuItem::with_id(
+            "click_through",
+            "Click-through",
+            true,
+            initial.click_through,
+            None,
+        );
         let diag = MenuItem::with_id("diag", "Log diagnostics", true, None);
         let exit = MenuItem::with_id("exit", "Exit", true, None);
         let menu = Menu::new();
@@ -95,6 +116,8 @@ impl Tray {
             &show,
             &add,
             &pin_menu,
+            &lock,
+            &text_menu,
             &op_menu,
             &click_through,
             &diag,
@@ -113,6 +136,8 @@ impl Tray {
             Tray {
                 _icon: tray,
                 pin,
+                text,
+                lock,
                 click_through,
             },
             rx,
@@ -124,6 +149,20 @@ impl Tray {
         for (m, item) in &self.pin {
             item.set_checked(*m == mode);
         }
+    }
+
+    pub fn sync_text(&self, c: TextColor) {
+        for (t, item) in &self.text {
+            item.set_checked(*t == c);
+        }
+    }
+
+    pub fn sync_lock(&self, on: bool) {
+        self.lock.set_checked(on);
+    }
+
+    pub fn lock_checked(&self) -> bool {
+        self.lock.is_checked()
     }
 
     pub fn click_through_checked(&self) -> bool {
@@ -166,6 +205,9 @@ mod tests {
         assert_eq!(parse("op_x"), None);
         assert_eq!(parse("pin_top"), Some(Cmd::Pin(PinMode::OnTop)));
         assert_eq!(parse("add_zone"), Some(Cmd::AddZone));
+        assert_eq!(parse("lock"), Some(Cmd::Lock));
+        assert_eq!(parse("text_dark"), Some(Cmd::Text(TextColor::Dark)));
+        assert_eq!(parse("pin_workerw"), None);
         assert_eq!(parse("nope"), None);
         assert_eq!(dial_rgba().len(), 32 * 32 * 4);
     }

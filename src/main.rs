@@ -2,23 +2,26 @@
 
 mod aliases;
 mod clock;
+mod placement;
+mod settings;
 mod tray;
 mod win32;
 mod zones;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use chrono::Utc;
 use eframe::egui::{self, Color32, FontId, Sense, Vec2};
+use placement::Rect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use settings::{Settings, TextColor, WindowSettings};
 use tray::Cmd;
-use win32::{Hwnd, PinMode};
+use win32::Hwnd;
 use zones::{AddError, Hit, ZoneList};
 
-const DEFAULT_OPACITY: u8 = 35;
-
-/// Appends a line to `skydial-m0.log` next to the exe (and stderr). Errors are ignored.
+/// Appends an error/warning line to `skydial.log` next to the exe (and stderr). Errors are ignored.
 pub fn log_line(msg: &str) {
     eprintln!("{msg}");
     let secs = std::time::SystemTime::now()
@@ -31,7 +34,7 @@ pub fn log_line(msg: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(exe.with_file_name("skydial-m0.log"))
+        .open(exe.with_file_name("skydial.log"))
     {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
@@ -78,52 +81,188 @@ struct App {
     hwnd: Hwnd,
     tray: tray::Tray,
     rx: Receiver<String>,
-    opacity: u8,
-    mode: PinMode,
+    s: WindowSettings,
+    /// Last state written (or loaded); a difference means a save is due.
+    saved: Settings,
+    /// False until the first frame has finished initial placement.
+    settled: bool,
+    path: Option<PathBuf>,
     visible: bool,
+    reapply_pin: bool,
     zones: ZoneList,
-    opts: clock::ClockOpts,
     panel: Option<AddPanel>,
     last_size: Vec2,
-    first_frame_logged: bool,
-    started: std::time::Instant,
-    post_show_logged: bool,
+    /// Last outer window size in physical pixels, to detect resizes and DPI changes.
+    last_px: (i32, i32),
+}
+
+/// Colours for one text choice. Everything is fully opaque.
+struct Palette {
+    main: Color32,
+    dim: Color32,
+    shadow: Color32,
+    marker: Color32,
+}
+
+fn palette(t: TextColor) -> Palette {
+    match t {
+        TextColor::Light => Palette {
+            main: Color32::WHITE,
+            dim: Color32::from_gray(210),
+            shadow: Color32::from_rgb(20, 20, 20),
+            marker: Color32::from_rgb(255, 190, 80),
+        },
+        TextColor::Dark => Palette {
+            main: Color32::from_rgb(16, 16, 20),
+            dim: Color32::from_gray(45),
+            shadow: Color32::from_rgb(235, 235, 235),
+            marker: Color32::from_rgb(140, 60, 0),
+        },
+    }
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        settings: Settings,
+        path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let hwnd: Hwnd = match cc.window_handle().map_err(|e| e.to_string())?.as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             other => return Err(format!("unexpected window handle {other:?}")),
         };
-        let mode = PinMode::DesktopBottom;
-        log_line(&format!("start: backend={}", backend_label(cc)));
-        match win32::init_window(hwnd) {
-            Ok(s) => log_line(&s),
-            Err(e) => log_line(&format!("init_window failed: {e}")),
+        let s = settings.window.clone();
+        let ctx = cc.egui_ctx.clone();
+        if let Err(e) = win32::init_window(hwnd, Box::new(move || ctx.request_repaint())) {
+            log_line(&format!("init_window failed: {e}"));
         }
-        if let Err(e) = win32::set_pin_mode(hwnd, mode) {
+        if let Err(e) = win32::set_pin_mode(hwnd, s.pin_mode) {
             log_line(&format!("set_pin_mode failed: {e}"));
         }
         // Panel and menus assume light text on a dark surface whatever the system theme.
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let (tray, rx) = tray::Tray::new(cc.egui_ctx.clone(), mode)?;
-        log_line(&win32::diagnostics(hwnd));
-        Ok(App {
+        let (tray, rx) = tray::Tray::new(cc.egui_ctx.clone(), &s)?;
+        let mut app = App {
             hwnd,
             tray,
             rx,
-            opacity: DEFAULT_OPACITY,
-            mode,
+            s,
+            saved: settings,
+            settled: false,
+            path,
             visible: true,
+            reapply_pin: false,
             zones: ZoneList::default(),
-            opts: clock::ClockOpts::default(),
             panel: None,
             last_size: Vec2::ZERO,
-            first_frame_logged: false,
-            started: std::time::Instant::now(),
-            post_show_logged: false,
-        })
+            last_px: (0, 0),
+        };
+        app.initial_placement();
+        Ok(app)
+    }
+
+    fn set_pos(&mut self, r: Rect) {
+        self.s.x = Some(r.left);
+        self.s.y = Some(r.top);
+    }
+
+    fn move_to(&mut self, r: Rect) {
+        if let Err(e) = win32::move_window(self.hwnd, r.left, r.top) {
+            log_line(&format!("move_window failed: {e}"));
+        }
+        self.set_pos(r);
+    }
+
+    /// Saved position (kept if usable, else moved onto the nearest work area) or, on first run,
+    /// the top-right of the primary work area. All in physical pixels.
+    fn initial_placement(&mut self) {
+        let Some(cur) = win32::window_rect(self.hwnd) else {
+            return;
+        };
+        let (w, h) = (cur.width(), cur.height());
+        self.last_px = (w, h);
+        let target = match (self.s.x, self.s.y) {
+            (Some(x), Some(y)) => {
+                let saved = Rect::new(x, y, x + w, y + h);
+                win32::work_area_nearest(saved).map(|work| placement::restore(saved, work))
+            }
+            _ => win32::primary_work_area().map(|work| {
+                let margin = (16 * win32::window_dpi(self.hwnd) / 96) as i32;
+                placement::top_right(work, w, h, margin)
+            }),
+        };
+        if let Some(t) = target {
+            self.move_to(t);
+        }
+    }
+
+    /// Moves the window fully into its monitor's work area (it grows upward near the bottom).
+    fn clamp_to_work(&mut self) {
+        let Some(r) = win32::window_rect(self.hwnd) else {
+            return;
+        };
+        let Some(work) = win32::work_area_nearest(r) else {
+            return;
+        };
+        let n = placement::clamp_into(r, work);
+        if n != r {
+            self.move_to(n);
+        }
+    }
+
+    /// After a resize: pull back only the overflow the growth caused (see placement).
+    fn clamp_after_resize(&mut self, old_px: (i32, i32)) {
+        let Some(new) = win32::window_rect(self.hwnd) else {
+            return;
+        };
+        let old = Rect::new(new.left, new.top, new.left + old_px.0, new.top + old_px.1);
+        let Some(work) = win32::work_area_nearest(new) else {
+            return;
+        };
+        let n = placement::clamp_after_resize(old, new, work);
+        if n != new {
+            self.move_to(n);
+        }
+    }
+
+    /// After a drag: remember the position, pulling it back if it ended up unusable.
+    fn drag_ended(&mut self) {
+        let Some(r) = win32::window_rect(self.hwnd) else {
+            return;
+        };
+        self.last_px = (r.width(), r.height());
+        let n = match win32::work_area_nearest(r) {
+            Some(work) => placement::restore(r, work),
+            None => r,
+        };
+        self.move_to(n);
+    }
+
+    fn reapply_pin_mode(&self) {
+        if let Err(e) = win32::set_pin_mode(self.hwnd, self.s.pin_mode) {
+            log_line(&format!("set_pin_mode failed: {e}"));
+        }
+    }
+
+    fn persist(&mut self) {
+        let cur = Settings {
+            window: self.s.clone(),
+        };
+        if !self.settled {
+            // Initial placement is not a user change: do not write (or overwrite a bad file).
+            self.settled = true;
+            self.saved = cur;
+            return;
+        }
+        if cur == self.saved {
+            return;
+        }
+        if let Some(p) = &self.path
+            && let Err(e) = settings::save(p, &cur)
+        {
+            log_line(&format!("saving settings failed: {e}"));
+        }
+        self.saved = cur;
     }
 
     fn open_panel(&mut self) {
@@ -142,53 +281,48 @@ impl App {
         }
     }
 
+    fn set_visible(&mut self, ctx: &egui::Context, v: bool) {
+        self.visible = v;
+        // Goes through winit so its visible flag stays in sync; pin is re-applied next frame.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(v));
+        self.reapply_pin = true;
+        ctx.request_repaint();
+    }
+
     fn handle(&mut self, ctx: &egui::Context, cmd: Cmd) {
-        let res = match cmd {
-            Cmd::ShowHide => {
-                self.visible = !self.visible;
-                win32::show_window(self.hwnd, self.visible)
-            }
+        match cmd {
+            Cmd::ShowHide => self.set_visible(ctx, !self.visible),
             Cmd::AddZone => {
-                self.visible = true;
-                let r = win32::show_window(self.hwnd, true);
+                self.set_visible(ctx, true);
                 self.open_panel();
-                r
             }
             Cmd::Pin(m) => {
-                self.mode = m;
-                let r = win32::set_pin_mode(self.hwnd, m);
-                if r.is_err() {
-                    self.mode = win32::current_mode();
+                self.s.pin_mode = m;
+                if let Err(e) = win32::set_pin_mode(self.hwnd, m) {
+                    log_line(&format!("set_pin_mode failed: {e}"));
+                    self.s.pin_mode = win32::current_mode();
                 }
-                self.tray.sync_pin(self.mode);
-                r
+                self.tray.sync_pin(self.s.pin_mode);
             }
-            Cmd::Opacity(p) => {
-                self.opacity = p;
-                Ok(())
+            Cmd::Lock => self.s.locked = self.tray.lock_checked(),
+            Cmd::Text(c) => {
+                self.s.text = c;
+                self.tray.sync_text(c);
             }
+            Cmd::Opacity(p) => self.s.opacity = p,
             Cmd::ClickThrough => {
                 let on = self.tray.click_through_checked();
+                self.s.click_through = on;
                 // winit keeps its own WS_EX_TRANSPARENT/LAYERED state in sync this way.
                 ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(on));
-                log_line(&format!(
-                    "click_through={on} via ViewportCommand::MousePassthrough"
-                ));
-                Ok(())
             }
-            Cmd::Diagnostics => {
-                log_line(&win32::diagnostics(self.hwnd));
-                Ok(())
-            }
+            Cmd::Diagnostics => log_line(&win32::diagnostics(self.hwnd)),
             Cmd::Exit => {
+                self.persist();
                 // Make sure a hidden window still processes the close request.
-                let _ = win32::show_window(self.hwnd, true);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                Ok(())
             }
-        };
-        if let Err(e) = res {
-            log_line(&format!("menu command failed: {e}"));
         }
     }
 
@@ -197,6 +331,7 @@ impl App {
         let mut close_panel = false;
         let mut open_panel = false;
         let mut width = CLOCK_W;
+        let pal = palette(self.s.text);
         if let Some(p) = &mut self.panel {
             width = PANEL_W;
             match panel_ui(ui, p, &mut self.zones) {
@@ -205,18 +340,23 @@ impl App {
             }
         } else if self.zones.entries.is_empty() {
             width = EMPTY_W;
+            // Opaque at every background opacity.
             let b = egui::Button::new(egui::RichText::new("Add time zone").color(Color32::WHITE))
                 .fill(Color32::from_rgb(40, 70, 120));
             open_panel = ui.add(b).clicked();
         } else {
             let now = Utc::now();
             let local = chrono::Local;
+            let opts = clock::ClockOpts {
+                hour24: self.s.hour24,
+                seconds: self.s.seconds,
+            };
             for z in &self.zones.entries {
-                let v = clock::view(z.tz, &z.label, now, &local, self.opts);
-                clock_row(ui, &v);
+                let v = clock::view(z.tz, &z.label, now, &local, opts);
+                clock_row(ui, &v, &pal);
             }
             ui.ctx()
-                .request_repaint_after(clock::next_redraw(now, self.opts));
+                .request_repaint_after(clock::next_redraw(now, opts));
         }
         if close_panel {
             self.close_panel();
@@ -233,10 +373,10 @@ enum PanelAction {
     Close,
 }
 
-fn shadow_text(ui: &mut egui::Ui, s: &str, size: f32, color: Color32) {
+fn shadow_text(ui: &mut egui::Ui, s: &str, size: f32, color: Color32, shadow: Color32) {
     let font = FontId::proportional(size);
     let p = ui.painter();
-    let shadow = p.layout_no_wrap(s.to_owned(), font.clone(), Color32::from_rgb(20, 20, 20));
+    let shadow = p.layout_no_wrap(s.to_owned(), font.clone(), shadow);
     let main = p.layout_no_wrap(s.to_owned(), font, color);
     let (rect, _) = ui.allocate_exact_size(main.size(), Sense::hover());
     let p = ui.painter();
@@ -244,16 +384,21 @@ fn shadow_text(ui: &mut egui::Ui, s: &str, size: f32, color: Color32) {
     p.galley(rect.min, main, Color32::WHITE);
 }
 
-fn clock_row(ui: &mut egui::Ui, v: &clock::ClockView) {
-    let dim = Color32::from_gray(210);
+fn clock_row(ui: &mut egui::Ui, v: &clock::ClockView, pal: &Palette) {
     ui.horizontal(|ui| {
-        shadow_text(ui, &v.label, 15.0, Color32::WHITE);
+        shadow_text(ui, &v.label, 15.0, pal.main, pal.shadow);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            shadow_text(ui, &v.time, 20.0, Color32::WHITE);
+            shadow_text(ui, &v.time, 20.0, pal.main, pal.shadow);
         });
     });
     ui.horizontal(|ui| {
-        shadow_text(ui, &format!("{}  |  {}", v.date, v.offset), 11.0, dim);
+        shadow_text(
+            ui,
+            &format!("{}  |  {}", v.date, v.offset),
+            11.0,
+            pal.dim,
+            pal.shadow,
+        );
         let marker = match v.day {
             clock::Day::Same => None,
             clock::Day::Yesterday => Some("Yesterday"),
@@ -261,7 +406,7 @@ fn clock_row(ui: &mut egui::Ui, v: &clock::ClockView) {
         };
         if let Some(m) = marker {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                shadow_text(ui, m, 11.0, Color32::from_rgb(255, 190, 80));
+                shadow_text(ui, m, 11.0, pal.marker, pal.shadow);
             });
         }
     });
@@ -351,22 +496,6 @@ fn panel_ui(ui: &mut egui::Ui, p: &mut AddPanel, zones: &mut ZoneList) -> PanelA
     action
 }
 
-#[cfg(feature = "wgpu")]
-fn backend_label(cc: &eframe::CreationContext<'_>) -> String {
-    match &cc.wgpu_render_state {
-        Some(rs) => {
-            let i = rs.adapter.get_info();
-            format!("wgpu {:?} / {}", i.backend, i.name)
-        }
-        None => "wgpu (no render state)".into(),
-    }
-}
-
-#[cfg(not(feature = "wgpu"))]
-fn backend_label(_cc: &eframe::CreationContext<'_>) -> String {
-    "glow (OpenGL)".into()
-}
-
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(id) = self.rx.try_recv() {
@@ -375,6 +504,23 @@ impl eframe::App for App {
                 None => log_line(&format!("unknown menu id {id}")),
             }
         }
+        let ev = win32::take_events();
+        if ev & win32::EVT_MOVED != 0 {
+            self.drag_ended();
+        }
+        if ev & win32::EVT_DISPLAY != 0 {
+            self.clamp_to_work();
+        }
+        if ev & win32::EVT_RESUME != 0 {
+            // Z order can be lost over sleep; make sure the clocks are redrawn at once.
+            self.reapply_pin_mode();
+        }
+        if ev != 0 {
+            // Clocks recompute from the current time and local zone on every redraw.
+            ctx.request_repaint();
+        }
+        // ui() does not run while the window is hidden; keep tray changes saved.
+        self.persist();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
@@ -382,31 +528,29 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if !self.first_frame_logged {
-            self.first_frame_logged = true;
-            log_line(&format!("first frame: {}", win32::diagnostics(self.hwnd)));
-        }
-        if !self.post_show_logged {
-            if self.started.elapsed().as_millis() >= 1000 {
-                self.post_show_logged = true;
-                log_line(&format!("post-show: {}", win32::diagnostics(self.hwnd)));
-            } else {
-                // Bounded: stops after the single post-show log line.
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(250));
-            }
+        if std::mem::take(&mut self.reapply_pin) {
+            self.reapply_pin_mode();
         }
         let ctx = ui.ctx().clone();
+        // A resize or DPI change: keep the window inside its monitor (not mid-drag).
+        if !win32::moving()
+            && let Some(r) = win32::window_rect(self.hwnd)
+            && (r.width(), r.height()) != self.last_px
+        {
+            let old_px = std::mem::replace(&mut self.last_px, (r.width(), r.height()));
+            self.clamp_after_resize(old_px);
+        }
+
         let rect = ui.max_rect();
         let bg = ui.interact(rect, ui.scope_id().with("bg"), Sense::click_and_drag());
-        if bg.drag_started_by(egui::PointerButton::Primary) {
+        if !self.s.locked && bg.drag_started_by(egui::PointerButton::Primary) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let p = ui.painter();
         p.rect_filled(
             rect,
             12.0,
-            Color32::from_black_alpha(opacity_to_alpha(self.opacity)),
+            Color32::from_black_alpha(opacity_to_alpha(self.s.opacity)),
         );
         if bg.hovered() {
             p.rect_filled(rect, 12.0, Color32::from_white_alpha(14));
@@ -414,6 +558,7 @@ impl eframe::App for App {
 
         let mut remove = None;
         let mut add = false;
+        let (lock0, text0) = (self.s.locked, self.s.text);
         bg.context_menu(|ui| {
             if ui.button("Add time zone").clicked() {
                 add = true;
@@ -429,9 +574,19 @@ impl eframe::App for App {
                     }
                 });
             });
-            ui.checkbox(&mut self.opts.hour24, "24-hour");
-            ui.checkbox(&mut self.opts.seconds, "Seconds");
+            ui.checkbox(&mut self.s.hour24, "24-hour");
+            ui.checkbox(&mut self.s.seconds, "Seconds");
+            ui.checkbox(&mut self.s.locked, "Lock position");
+            ui.separator();
+            ui.radio_value(&mut self.s.text, TextColor::Light, "Light text");
+            ui.radio_value(&mut self.s.text, TextColor::Dark, "Dark text");
         });
+        if self.s.locked != lock0 {
+            self.tray.sync_lock(self.s.locked);
+        }
+        if self.s.text != text0 {
+            self.tray.sync_text(self.s.text);
+        }
         if let Some(i) = remove {
             self.zones.remove(i);
         }
@@ -450,40 +605,28 @@ impl eframe::App for App {
                 .show(ui, |ui| self.content_ui(ui));
             size = (out.inner, out.content_size.y);
         });
-        let max_h = ctx
-            .input(|i| i.viewport().monitor_size)
-            .map_or(800.0, |m| m.y - 60.0);
+        // Height cap: the current monitor's work area, converted to points.
+        let max_h = win32::window_rect(self.hwnd)
+            .and_then(win32::work_area_nearest)
+            .map_or(800.0, |w| w.height() as f32 / ctx.pixels_per_point() - 20.0);
         let want = Vec2::new(size.0 + 2.0 * PAD.x, (size.1 + 2.0 * PAD.y).min(max_h));
         if want != self.last_size {
             self.last_size = want;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
             ctx.request_repaint();
         }
+        self.persist();
     }
 }
 
-fn native_options() -> eframe::NativeOptions {
+fn native_options(s: &WindowSettings) -> eframe::NativeOptions {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([EMPTY_W + 2.0 * PAD.x, 60.0])
         .with_transparent(true)
         .with_decorations(false)
         .with_taskbar(false)
-        .with_resizable(false);
-    #[cfg(feature = "wgpu")]
-    {
-        use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, wgpu};
-        let mut wgpu_options = WgpuConfiguration::default();
-        if let WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
-            setup.instance_descriptor.backends = wgpu::Backends::DX12;
-        }
-        eframe::NativeOptions {
-            viewport,
-            renderer: eframe::Renderer::Wgpu,
-            wgpu_options,
-            ..Default::default()
-        }
-    }
-    #[cfg(not(feature = "wgpu"))]
+        .with_resizable(false)
+        .with_mouse_passthrough(s.click_through);
     eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
@@ -492,18 +635,34 @@ fn native_options() -> eframe::NativeOptions {
 }
 
 fn main() {
+    let path = settings::default_path();
+    let settings = match &path {
+        Some(p) => match settings::load(p) {
+            settings::Loaded::Ok(s) => s,
+            settings::Loaded::Missing => Settings::default(),
+            settings::Loaded::Bad(e) => {
+                log_line(&format!("settings file unusable, using defaults: {e}"));
+                Settings::default()
+            }
+        },
+        None => {
+            log_line("APPDATA not set; settings will not be saved");
+            Settings::default()
+        }
+    };
+    let opts = native_options(&settings.window);
     let res = eframe::run_native(
         "SkyDial",
-        native_options(),
-        Box::new(|cc| {
-            let app = App::new(cc).inspect_err(|e| log_line(&format!("startup failed: {e}")))?;
+        opts,
+        Box::new(move |cc| {
+            let app = App::new(cc, settings, path)
+                .inspect_err(|e| log_line(&format!("startup failed: {e}")))?;
             Ok(Box::new(app))
         }),
     );
     if let Err(e) = res {
         log_line(&format!("eframe error: {e}"));
     }
-    log_line("exit");
 }
 
 #[cfg(test)]
@@ -517,5 +676,15 @@ mod tests {
         assert_eq!(opacity_to_alpha(100), 255);
         assert_eq!(opacity_to_alpha(200), 255);
         assert!((0..100).all(|p| opacity_to_alpha(p) <= opacity_to_alpha(p + 1)));
+    }
+
+    #[test]
+    fn text_is_opaque() {
+        for t in [TextColor::Light, TextColor::Dark] {
+            let p = palette(t);
+            for c in [p.main, p.dim, p.shadow, p.marker] {
+                assert_eq!(c.a(), 255);
+            }
+        }
     }
 }

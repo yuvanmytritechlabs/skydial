@@ -165,7 +165,49 @@ mod tests {
         assert!(zones("michigan").contains(&America::Detroit));
         let tx = zones("texas");
         assert!(tx.contains(&America::Chicago) && tx.contains(&America::Denver));
-        assert!(zones("indiana").len() > 2);
+        let indiana = zones("indiana");
+        for id in [
+            "America/Indiana/Indianapolis",
+            "America/Chicago",
+            "America/Indiana/Knox",
+            "America/Indiana/Tell_City",
+            "America/Indiana/Vincennes",
+            "America/Indiana/Petersburg",
+            "America/Indiana/Winamac",
+            "America/Indiana/Marengo",
+            "America/Indiana/Vevay",
+        ] {
+            let tz: Tz = id.parse().unwrap();
+            assert!(indiana.contains(&tz), "{id}");
+        }
+    }
+
+    #[test]
+    fn country_aliases() {
+        for (q, ids) in [
+            (
+                "mexico",
+                &[
+                    "America/Tijuana",
+                    "America/Hermosillo",
+                    "America/Cancun",
+                    "America/Chihuahua",
+                    "America/Monterrey",
+                ][..],
+            ),
+            ("chile", &["America/Punta_Arenas", "Pacific/Easter"][..]),
+            ("canada", &["America/Regina"][..]),
+            (
+                "australia",
+                &["Australia/Hobart", "Australia/Lord_Howe"][..],
+            ),
+        ] {
+            let found = zones(q);
+            for id in ids {
+                let tz: Tz = id.parse().unwrap();
+                assert!(found.contains(&tz), "{q}: {id}");
+            }
+        }
     }
 
     #[test]

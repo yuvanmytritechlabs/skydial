@@ -112,6 +112,22 @@ mod tests {
     }
 
     #[test]
+    fn exact_instant_of_us_dst_start() {
+        let ny = chrono_tz::America::New_York;
+        // 2025-03-09 07:00 UTC is the switch from EST (UTC-5) to EDT (UTC-4).
+        let before = v(ny, Tz::UTC, utc(2025, 3, 9, 6, 59, 0));
+        assert_eq!(
+            (before.time.as_str(), before.offset.as_str()),
+            ("01:59", "-5h")
+        );
+        let after = v(ny, Tz::UTC, utc(2025, 3, 9, 7, 0, 0));
+        assert_eq!(
+            (after.time.as_str(), after.offset.as_str()),
+            ("03:00", "-4h")
+        );
+    }
+
+    #[test]
     fn us_dst_start_and_end_vs_london() {
         let ny = chrono_tz::America::New_York;
         // Before US DST (2025-03-09) and before UK DST (03-30): 5h behind London.
