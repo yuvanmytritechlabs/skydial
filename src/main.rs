@@ -126,6 +126,22 @@ impl App {
         })
     }
 
+    fn open_panel(&mut self) {
+        if self.panel.is_none() {
+            self.panel = Some(AddPanel::new());
+        }
+        if let Err(e) = win32::set_interactive(self.hwnd, true) {
+            log_line(&format!("set_interactive(true) failed: {e}"));
+        }
+    }
+
+    fn close_panel(&mut self) {
+        self.panel = None;
+        if let Err(e) = win32::set_interactive(self.hwnd, false) {
+            log_line(&format!("set_interactive(false) failed: {e}"));
+        }
+    }
+
     fn handle(&mut self, ctx: &egui::Context, cmd: Cmd) {
         let res = match cmd {
             Cmd::ShowHide => {
@@ -133,9 +149,10 @@ impl App {
                 win32::show_window(self.hwnd, self.visible)
             }
             Cmd::AddZone => {
-                self.panel.get_or_insert_with(AddPanel::new);
                 self.visible = true;
-                win32::show_window(self.hwnd, true)
+                let r = win32::show_window(self.hwnd, true);
+                self.open_panel();
+                r
             }
             Cmd::Pin(m) => {
                 self.mode = m;
@@ -202,10 +219,10 @@ impl App {
                 .request_repaint_after(clock::next_redraw(now, self.opts));
         }
         if close_panel {
-            self.panel = None;
+            self.close_panel();
         }
         if open_panel {
-            self.panel = Some(AddPanel::new());
+            self.open_panel();
         }
         width
     }
@@ -419,7 +436,7 @@ impl eframe::App for App {
             self.zones.remove(i);
         }
         if add {
-            self.panel.get_or_insert_with(AddPanel::new);
+            self.open_panel();
         }
 
         let mut size = (CLOCK_W, 0.0);

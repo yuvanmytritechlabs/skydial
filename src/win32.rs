@@ -2,7 +2,7 @@
 //! A window handle is passed around as a plain `isize` (`Hwnd`) so callers stay Win32-free.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -13,11 +13,12 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetParent,
-    GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SMTO_NORMAL,
-    STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
-    WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    SMTO_NORMAL, STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_STYLECHANGING, WM_WINDOWPOSCHANGING, WS_CHILD, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{BOOL, w};
 
@@ -44,6 +45,8 @@ impl PinMode {
 }
 
 static MODE: AtomicU8 = AtomicU8::new(0);
+/// While set (add panel open) the DesktopBottom hooks let the window activate and rise.
+static INTERACTIVE: AtomicBool = AtomicBool::new(false);
 /// Window style saved while parented to the WorkerW layer.
 static SAVED_STYLE: AtomicIsize = AtomicIsize::new(0);
 const SUBCLASS_ID: usize = 0x534b_5944;
@@ -97,7 +100,7 @@ unsafe extern "system" fn subclass_proc(
             let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
         }
     }
-    if current_mode() == PinMode::DesktopBottom {
+    if current_mode() == PinMode::DesktopBottom && !INTERACTIVE.load(Ordering::SeqCst) {
         if msg == WM_WINDOWPOSCHANGING {
             let pos = lparam.0 as *mut WINDOWPOS;
             if !pos.is_null() {
@@ -160,6 +163,23 @@ pub fn show_window(hwnd: Hwnd, visible: bool) -> Result<(), String> {
     }
     if visible {
         set_pin_mode(hwnd, current_mode())?;
+    }
+    Ok(())
+}
+
+/// Lets the window take focus (on) for typing, or returns it to its pinned position (off).
+pub fn set_interactive(hwnd: Hwnd, on: bool) -> Result<(), String> {
+    let h = hw(hwnd);
+    INTERACTIVE.store(on, Ordering::SeqCst);
+    if !on {
+        return set_pin_mode(hwnd, current_mode());
+    }
+    // SAFETY: SetWindowPos/SetForegroundWindow on our own live window; no pointers involved.
+    unsafe {
+        SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE).map_err(err)?;
+        if !SetForegroundWindow(h).as_bool() {
+            crate::log_line("SetForegroundWindow refused");
+        }
     }
     Ok(())
 }
