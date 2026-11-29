@@ -69,3 +69,9 @@ Decision: the figures are accepted as is. Working-set trimming was rejected beca
 - A position that leaves at least 40 px of the title row visible is kept even if partly off-screen; it is pulled back only after a display change.
 - Window opacity of 0% is stored as alpha 1/255 so the widget stays draggable.
 - Windows only; no network access, no telemetry.
+
+## Releases are unsigned
+Release builds are not code signed, so SmartScreen shows "Unknown publisher". The file details (Properties, Details) show the company, Yuvanmytri Tech labs.
+
+## License
+Proprietary. Copyright © 2026 Yuvanmytri Tech labs. All rights reserved. See [LICENSE](LICENSE).
