@@ -12,6 +12,7 @@ mod zones;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use eframe::egui::{self, Color32, FontId, Sense, Vec2};
@@ -49,6 +50,15 @@ pub fn log_line(msg: &str) {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
 }
+
+/// True when started with `--diag`: extra layout/window diagnostics go to the log.
+fn diag_enabled() -> bool {
+    static DIAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIAG.get_or_init(|| std::env::args().any(|a| a == "--diag"))
+}
+
+const DIAG_WINDOW: Duration = Duration::from_secs(10);
+const DIAG_FRAMES: u32 = 5;
 
 /// Opacity percent -> background alpha. 0% maps to 1/255 (not 0) so the window stays
 /// hit-testable and draggable (approved deviation).
@@ -156,6 +166,18 @@ struct App {
     last_size: Vec2,
     /// Last outer window size in physical pixels, to detect resizes and DPI changes.
     last_px: (i32, i32),
+    /// `--diag` state (inert otherwise).
+    diag: Diag,
+}
+
+#[derive(Default)]
+struct Diag {
+    start: Option<Instant>,
+    frames: u32,
+    /// Window and client geometry at the last diag line, to log resizes.
+    last: Option<String>,
+    /// Result of `init_window` (includes the corner-preference call).
+    init: String,
 }
 
 /// Colours for one text choice. Everything is fully opaque.
@@ -196,8 +218,13 @@ impl App {
         };
         let s = settings.window.clone();
         let ctx = cc.egui_ctx.clone();
-        if let Err(e) = win32::init_window(hwnd, Box::new(move || ctx.request_repaint())) {
-            log_line(&format!("init_window failed: {e}"));
+        let mut diag = Diag::default();
+        match win32::init_window(hwnd, Box::new(move || ctx.request_repaint())) {
+            Ok(m) => diag.init = m,
+            Err(e) => {
+                diag.init = format!("init_window failed: {e}");
+                log_line(&diag.init);
+            }
         }
         if let Err(e) = win32::set_pin_mode(hwnd, s.pin_mode) {
             log_line(&format!("set_pin_mode failed: {e}"));
@@ -229,8 +256,24 @@ impl App {
             panel: None,
             last_size: Vec2::ZERO,
             last_px: (0, 0),
+            diag,
         };
         app.initial_placement();
+        if diag_enabled() {
+            app.diag.start = Some(Instant::now());
+            log_line(&format!(
+                "diag startup: windows={} args={:?} ppp={} {} | {}",
+                win32::os_version(),
+                std::env::args().collect::<Vec<_>>(),
+                cc.egui_ctx.pixels_per_point(),
+                win32::diag_window(hwnd),
+                app.diag.init
+            ));
+            match &cc.gl {
+                Some(gl) => log_line(&format!("diag startup: {}", win32::gl_info(gl))),
+                None => log_line("diag startup: no GL context"),
+            }
+        }
         Ok(app)
     }
 
@@ -835,7 +878,8 @@ impl eframe::App for App {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let diag_rect = diag_enabled().then(|| ui.max_rect());
         if std::mem::take(&mut self.reapply_pin) {
             self.reapply_pin_mode();
         }
@@ -897,6 +941,48 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         self.persist();
+        if let Some(max_rect) = diag_rect {
+            self.diag_frame(&ctx, frame, max_rect);
+        }
+    }
+}
+
+impl App {
+    /// `--diag`: logs the first frames and every geometry change in the first 10 s.
+    fn diag_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame, max_rect: egui::Rect) {
+        let Some(start) = self.diag.start else {
+            return;
+        };
+        if start.elapsed() > DIAG_WINDOW {
+            return;
+        }
+        let win = win32::diag_window(self.hwnd);
+        let key = format!("{win} {max_rect:?}");
+        let first = self.diag.frames < DIAG_FRAMES;
+        let resized = self.diag.last.as_deref().is_some_and(|l| l != key);
+        if first || resized {
+            let gl = frame
+                .gl()
+                .map_or_else(|| "no GL".to_owned(), |gl| win32::gl_info(gl));
+            log_line(&format!(
+                "diag frame={} t={}ms{} ppp={} screen_rect={:?} max_rect={:?} requested_inner={:?} {} | {}",
+                self.diag.frames,
+                start.elapsed().as_millis(),
+                if resized { " RESIZE" } else { "" },
+                ctx.pixels_per_point(),
+                ctx.content_rect(),
+                max_rect,
+                self.last_size,
+                win,
+                gl
+            ));
+        }
+        self.diag.last = Some(key);
+        self.diag.frames += 1;
+        // Make sure the first frames happen even when idle; stops after DIAG_FRAMES.
+        if self.diag.frames < DIAG_FRAMES {
+            ctx.request_repaint();
+        }
     }
 }
 

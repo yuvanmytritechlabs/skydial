@@ -5,11 +5,13 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
+use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
@@ -19,17 +21,18 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
     RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
-    RegisterWindowMessageW, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
-    WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_TIMECHANGE,
-    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    FindWindowW, GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect,
+    HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PostMessageW, RegisterWindowMessageW, STYLESTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE,
+    WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_STYLECHANGING,
+    WM_TIMECHANGE, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use windows::core::w;
@@ -347,6 +350,89 @@ pub fn primary_work_area() -> Option<Rect> {
 pub fn window_dpi(hwnd: Hwnd) -> u32 {
     // SAFETY: read-only query on our own window.
     unsafe { GetDpiForWindow(hw(hwnd)) }
+}
+
+/// Diagnostic (`--diag`): Windows version, e.g. `10.0.19045`.
+pub fn os_version() -> String {
+    let mut vi = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `vi` is a valid OSVERSIONINFOW with its size field set, outliving the call.
+    let st = unsafe { RtlGetVersion(&mut vi) };
+    format!(
+        "{}.{}.{} (status {:#x})",
+        vi.dwMajorVersion, vi.dwMinorVersion, vi.dwBuildNumber, st.0
+    )
+}
+
+fn fmt_rect(r: &RECT) -> String {
+    format!(
+        "({},{},{},{}) {}x{}",
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        r.right - r.left,
+        r.bottom - r.top
+    )
+}
+
+/// Diagnostic (`--diag`): styles, window/client/extended-frame rects and DPI of the window.
+pub fn diag_window(hwnd: Hwnd) -> String {
+    let h = hw(hwnd);
+    // SAFETY: read-only style queries on our own window.
+    let (style, ex) = unsafe {
+        (
+            GetWindowLongPtrW(h, GWL_STYLE) as u32,
+            GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
+        )
+    };
+    let (mut wr, mut cr, mut fb) = (RECT::default(), RECT::default(), RECT::default());
+    // SAFETY: each out-pointer is a valid local RECT; the handle is our own window.
+    let (w_ok, c_ok) = unsafe {
+        (
+            GetWindowRect(h, &mut wr).is_ok(),
+            GetClientRect(h, &mut cr).is_ok(),
+        )
+    };
+    // SAFETY: `fb` is a valid RECT and the size passed matches its type.
+    let dwm = unsafe {
+        DwmGetWindowAttribute(
+            h,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut fb as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    let bad = |ok: bool| if ok { "" } else { "(failed)" };
+    format!(
+        "style={style:#010x} exstyle={ex:#010x} window_rect={}{} client_rect={}{} dwm_frame={}{} dpi={}",
+        fmt_rect(&wr),
+        bad(w_ok),
+        fmt_rect(&cr),
+        bad(c_ok),
+        fmt_rect(&fb),
+        bad(dwm.is_ok()),
+        window_dpi(hwnd)
+    )
+}
+
+/// Diagnostic (`--diag`): GL vendor/renderer/version and the current GL viewport.
+pub fn gl_info(gl: &eframe::glow::Context) -> String {
+    use eframe::glow::{HasContext, RENDERER, VENDOR, VERSION, VIEWPORT};
+    let mut vp = [0i32; 4];
+    // SAFETY: glGetString/glGetIntegerv are valid with a current context, which eframe's
+    // creation/update callbacks guarantee; `vp` has room for the 4 viewport ints.
+    let (vendor, renderer, version) = unsafe {
+        gl.get_parameter_i32_slice(VIEWPORT, &mut vp);
+        (
+            gl.get_parameter_string(VENDOR),
+            gl.get_parameter_string(RENDERER),
+            gl.get_parameter_string(VERSION),
+        )
+    };
+    format!("gl vendor={vendor:?} renderer={renderer:?} version={version:?} viewport={vp:?}")
 }
 
 const RUN_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
