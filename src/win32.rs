@@ -5,7 +5,9 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -13,16 +15,20 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromRect,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, WINDOWPOS, WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE,
-    WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_NCDESTROY, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-    WM_STYLECHANGING, WM_TIMECHANGE, WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    FindWindowW, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
+    RegisterWindowMessageW, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
+    WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_NCDESTROY,
+    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_TIMECHANGE, WM_WINDOWPOSCHANGING,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
+
+use windows::core::w;
 
 use crate::placement::Rect;
 pub use crate::settings::PinMode;
@@ -35,12 +41,16 @@ pub const EVT_RESUME: u32 = 2;
 pub const EVT_DISPLAY: u32 = 4;
 /// Clock or local time zone changed (repaint only).
 pub const EVT_TIME: u32 = 8;
+/// A second instance asked this one to show itself.
+pub const EVT_SHOW: u32 = 16;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// While set (add panel open) the Desktop hooks let the window activate and rise.
 static INTERACTIVE: AtomicBool = AtomicBool::new(false);
 /// True between WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE (a drag is in progress).
 static MOVING: AtomicBool = AtomicBool::new(false);
+/// Registered message a second instance posts to the running one's widget window.
+static SHOW_MSG: OnceLock<u32> = OnceLock::new();
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 const SUBCLASS_ID: usize = 0x534b_5944;
@@ -95,6 +105,10 @@ unsafe extern "system" fn subclass_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg != 0 && SHOW_MSG.get() == Some(&msg) {
+        post_event(EVT_SHOW);
+        return LRESULT(0);
+    }
     match msg {
         WM_STYLECHANGING => {
             let ss = lparam.0 as *mut STYLESTRUCT;
@@ -150,6 +164,7 @@ unsafe extern "system" fn subclass_proc(
 /// (on the UI thread, from the window proc) after an event is queued for [`take_events`].
 pub fn init_window(hwnd: Hwnd, wake: Box<dyn Fn() + Send + Sync>) -> Result<String, String> {
     let _ = WAKE.set(wake);
+    let _ = SHOW_MSG.set(show_message());
     let h = hw(hwnd);
     // SAFETY: `h` is the live eframe window owned by this thread; these calls only change its
     // extended style bits and install a subclass whose proc is a valid `extern "system"` fn.
@@ -183,6 +198,44 @@ pub fn init_window(hwnd: Hwnd, wake: Box<dyn Fn() + Send + Sync>) -> Result<Stri
         "init_window: subclass installed={sub_ok}, rounded corners={:?}",
         corner.map_err(err)
     ))
+}
+
+fn show_message() -> u32 {
+    // SAFETY: the argument is a valid, NUL-terminated static wide string.
+    unsafe { RegisterWindowMessageW(w!("SkyDial.ShowWindow")) }
+}
+
+/// Claims the single-instance mutex. Returns false when another instance is already running,
+/// after asking it to show its widget. Any failure to detect or signal is ignored (returns true
+/// when the mutex can't be created, so the app still starts; false only with a live instance).
+pub fn claim_single_instance() -> bool {
+    // SAFETY: a null security descriptor and a valid static wide name are accepted.
+    let created = unsafe { CreateMutexW(None, false, w!("Local\\SkyDial.SingleInstance")) };
+    // SAFETY: read of the calling thread's last error right after the call above, nothing between.
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // The handle is deliberately never closed: the mutex lives as long as this process.
+    if created.is_err() || !exists {
+        return true;
+    }
+    // The widget window is the winit window titled exactly "SkyDial" (the settings window has a
+    // different title, and other classes are not matched).
+    // SAFETY: valid static wide strings; the returned handle is only used to post a message.
+    unsafe {
+        if let Ok(h) = FindWindowW(w!("Window Class"), w!("SkyDial")) {
+            let _ = PostMessageW(Some(h), show_message(), WPARAM(0), LPARAM(0));
+        }
+    }
+    false
+}
+
+/// Shows a native popup menu at the cursor (not clipped to the window). Blocks until closed;
+/// the chosen item is delivered through the MenuEvent handler.
+pub fn show_context_menu(hwnd: Hwnd, menu: &tray_icon::menu::Menu) {
+    use tray_icon::menu::ContextMenu;
+    // SAFETY: hwnd is our own live window and the call runs on the thread that owns it.
+    unsafe {
+        menu.show_context_menu_for_hwnd(hwnd, None);
+    }
 }
 
 /// Lets the window take focus (on) for typing, or returns it to its pinned position (off).
@@ -285,26 +338,4 @@ pub fn primary_work_area() -> Option<Rect> {
 pub fn window_dpi(hwnd: Hwnd) -> u32 {
     // SAFETY: read-only query on our own window.
     unsafe { GetDpiForWindow(hw(hwnd)) }
-}
-
-pub fn diagnostics(hwnd: Hwnd) -> String {
-    let h = hw(hwnd);
-    let r = window_rect(hwnd).unwrap_or(Rect::new(0, 0, 0, 0));
-    // SAFETY: read-only style queries on our own window.
-    let (style, ex) = unsafe {
-        (
-            GetWindowLongPtrW(h, GWL_STYLE) as u32,
-            GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
-        )
-    };
-    format!(
-        "hwnd={:?} style=0x{style:08X} exstyle=0x{ex:08X} dpi={} rect=({},{})-({},{}) mode={:?}",
-        h.0,
-        window_dpi(hwnd),
-        r.left,
-        r.top,
-        r.right,
-        r.bottom,
-        current_mode()
-    )
 }

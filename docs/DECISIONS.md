@@ -21,3 +21,9 @@
 
 ## D4 — Off-screen handling (M2, 2026-11-29)
 On start and after a drag, a position that leaves at least 40 px of the title row visible is kept, even if the widget is partly off the screen edge. Growth may only clamp the part that grew. When the display layout changes (WM_DISPLAYCHANGE), the widget is pulled fully back into the work area. The user was told about this difference and raised no objection.
+
+## D5 — Tray "Log diagnostics" removed (M3, 2026-11-29)
+The M3 tray menu follows the spec list exactly. The M0/M2 diagnostics item and `win32::diagnostics` were removed. Errors still go to `skydial.log`.
+
+## D6 — Right-click menu is native (M3, 2026-11-29)
+egui popups are clipped to the small widget window, so the right-click menu uses a native popup menu, the same mechanism the tray menu uses.

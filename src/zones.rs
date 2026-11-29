@@ -15,6 +15,13 @@ pub enum AddError {
     Duplicate,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum RenameError {
+    Blank,
+    Duplicate,
+    OutOfRange,
+}
+
 #[derive(Default)]
 pub struct ZoneList {
     pub entries: Vec<Zone>,
@@ -37,6 +44,46 @@ impl ZoneList {
     pub fn remove(&mut self, idx: usize) {
         if idx < self.entries.len() {
             self.entries.remove(idx);
+        }
+    }
+
+    /// Renames entry `idx`. The label is trimmed; a blank one is refused, as is one that would
+    /// duplicate another entry (same zone and label). Keeping the current label is fine.
+    pub fn rename(&mut self, idx: usize, label: &str) -> Result<(), RenameError> {
+        let label = label.trim();
+        let tz = self.entries.get(idx).ok_or(RenameError::OutOfRange)?.tz;
+        if label.is_empty() {
+            return Err(RenameError::Blank);
+        }
+        if self
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(i, z)| i != idx && z.tz == tz && z.label == label)
+        {
+            return Err(RenameError::Duplicate);
+        }
+        self.entries[idx].label = label.to_owned();
+        Ok(())
+    }
+
+    /// Moves entry `idx` one place earlier. False (nothing changed) at the top or out of range.
+    pub fn move_up(&mut self, idx: usize) -> bool {
+        if idx == 0 || idx >= self.entries.len() {
+            return false;
+        }
+        self.entries.swap(idx - 1, idx);
+        true
+    }
+
+    /// Moves entry `idx` one place later. False (nothing changed) at the end or out of range.
+    pub fn move_down(&mut self, idx: usize) -> bool {
+        match idx.checked_add(1) {
+            Some(next) if next < self.entries.len() => {
+                self.entries.swap(idx, next);
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -232,5 +279,46 @@ mod tests {
             l.remove(0);
         }
         assert!(l.entries.is_empty());
+    }
+
+    #[test]
+    fn rename_rules() {
+        let mut l = ZoneList::default();
+        l.add(Asia::Kolkata, "A").unwrap();
+        l.add(Asia::Kolkata, "B").unwrap();
+        l.add(America::New_York, "A").unwrap();
+        assert_eq!(l.rename(1, "A"), Err(RenameError::Duplicate));
+        assert_eq!(l.rename(1, "  "), Err(RenameError::Blank));
+        assert_eq!(l.rename(9, "x"), Err(RenameError::OutOfRange));
+        assert_eq!(l.entries[1].label, "B");
+        // Same label on a different zone, and keeping the current label, are fine.
+        assert!(l.rename(2, "B").is_ok());
+        assert!(l.rename(0, " A ").is_ok());
+        assert_eq!(l.entries[0].label, "A");
+        assert_eq!(l.entries[2].label, "B");
+    }
+
+    #[test]
+    fn moves_respect_the_ends() {
+        let mut l = ZoneList::default();
+        assert!(!l.move_up(0) && !l.move_down(0));
+        l.add(Asia::Kolkata, "A").unwrap();
+        l.add(Asia::Kolkata, "B").unwrap();
+        l.add(Asia::Kolkata, "C").unwrap();
+        let order = |l: &ZoneList| {
+            l.entries
+                .iter()
+                .map(|z| z.label.clone())
+                .collect::<String>()
+        };
+        assert!(!l.move_up(0));
+        assert!(!l.move_down(2));
+        assert!(!l.move_up(7) && !l.move_down(7));
+        assert!(!l.move_down(usize::MAX));
+        assert_eq!(order(&l), "ABC");
+        assert!(l.move_down(0));
+        assert_eq!(order(&l), "BAC");
+        assert!(l.move_up(2));
+        assert_eq!(order(&l), "BCA");
     }
 }

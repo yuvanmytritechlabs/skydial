@@ -19,7 +19,11 @@ pub enum Cmd {
     Text(TextColor),
     Opacity(u8),
     ClickThrough,
-    Diagnostics,
+    Hour24,
+    Seconds,
+    ToggleLock,
+    Remove(usize),
+    Settings,
     Exit,
 }
 
@@ -33,9 +37,18 @@ pub fn parse(id: &str) -> Option<Cmd> {
         "text_light" => Cmd::Text(TextColor::Light),
         "text_dark" => Cmd::Text(TextColor::Dark),
         "click_through" => Cmd::ClickThrough,
-        "diag" => Cmd::Diagnostics,
+        "settings" => Cmd::Settings,
         "exit" => Cmd::Exit,
-        _ => Cmd::Opacity(id.strip_prefix("op_")?.parse().ok().filter(|p| *p <= 100)?),
+        "hour24" => Cmd::Hour24,
+        "seconds" => Cmd::Seconds,
+        "ctx_lock" => Cmd::ToggleLock,
+        _ => {
+            if let Some(i) = id.strip_prefix("rm_") {
+                Cmd::Remove(i.parse().ok()?)
+            } else {
+                Cmd::Opacity(id.strip_prefix("op_")?.parse().ok().filter(|p| *p <= 100)?)
+            }
+        }
     })
 }
 
@@ -62,7 +75,7 @@ impl Tray {
         TrayIconEvent::set_event_handler(Some(|_| {}));
 
         let e = |r: Result<(), tray_icon::menu::Error>| r.map_err(|e| e.to_string());
-        let show = MenuItem::with_id("show_hide", "Show / Hide", true, None);
+        let show = MenuItem::with_id("show_hide", "Show/Hide", true, None);
         let add = MenuItem::with_id("add_zone", "Add time zone", true, None);
         let pin = [
             (PinMode::Desktop, "pin_desktop", "Desktop"),
@@ -109,7 +122,7 @@ impl Tray {
             initial.click_through,
             None,
         );
-        let diag = MenuItem::with_id("diag", "Log diagnostics", true, None);
+        let settings = MenuItem::with_id("settings", "Settings\u{2026}", true, None);
         let exit = MenuItem::with_id("exit", "Exit", true, None);
         let menu = Menu::new();
         e(menu.append_items(&[
@@ -117,10 +130,10 @@ impl Tray {
             &add,
             &pin_menu,
             &lock,
-            &text_menu,
-            &op_menu,
             &click_through,
-            &diag,
+            &op_menu,
+            &text_menu,
+            &settings,
             &PredefinedMenuItem::separator(),
             &exit,
         ]))?;
@@ -170,6 +183,30 @@ impl Tray {
     }
 }
 
+/// Right-click menu, rebuilt on every open so check marks and the Remove list are current.
+pub fn context_menu(s: &WindowSettings, labels: &[String]) -> Result<Menu, String> {
+    let e = |r: Result<(), tray_icon::menu::Error>| r.map_err(|e| e.to_string());
+    let menu = Menu::new();
+    let remove = Submenu::new("Remove", !labels.is_empty());
+    for (i, l) in labels.iter().enumerate() {
+        e(remove.append(&MenuItem::with_id(format!("rm_{i}"), l, true, None)))?;
+    }
+    let check = |id: &str, label: &str, on: bool| CheckMenuItem::with_id(id, label, true, on, None);
+    e(menu.append_items(&[
+        &MenuItem::with_id("add_zone", "Add time zone", true, None),
+        &remove,
+        &check("hour24", "24-hour", s.hour24),
+        &check("seconds", "Seconds", s.seconds),
+        &check("ctx_lock", "Lock position", s.locked),
+        &PredefinedMenuItem::separator(),
+        &check("text_light", "Light text", s.text == TextColor::Light),
+        &check("text_dark", "Dark text", s.text == TextColor::Dark),
+        &PredefinedMenuItem::separator(),
+        &MenuItem::with_id("settings", "Settings\u{2026}", true, None),
+    ]))?;
+    Ok(menu)
+}
+
 /// 32x32 dial: ring, dark face, two hands.
 fn dial_rgba() -> Vec<u8> {
     let mut px = Vec::with_capacity(32 * 32 * 4);
@@ -207,6 +244,11 @@ mod tests {
         assert_eq!(parse("add_zone"), Some(Cmd::AddZone));
         assert_eq!(parse("lock"), Some(Cmd::Lock));
         assert_eq!(parse("text_dark"), Some(Cmd::Text(TextColor::Dark)));
+        assert_eq!(parse("settings"), Some(Cmd::Settings));
+        assert_eq!(parse("rm_2"), Some(Cmd::Remove(2)));
+        assert_eq!(parse("rm_x"), None);
+        assert_eq!(parse("hour24"), Some(Cmd::Hour24));
+        assert_eq!(parse("diag"), None);
         assert_eq!(parse("pin_workerw"), None);
         assert_eq!(parse("nope"), None);
         assert_eq!(dial_rgba().len(), 32 * 32 * 4);

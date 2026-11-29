@@ -16,10 +16,12 @@ use chrono::Utc;
 use eframe::egui::{self, Color32, FontId, Sense, Vec2};
 use placement::Rect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use settings::{Settings, TextColor, WindowSettings};
+use settings::{
+    Persister, Settings, TEXT_SIZE_DEFAULT, TEXT_SIZE_MAX, TEXT_SIZE_MIN, TextColor, WindowSettings,
+};
 use tray::Cmd;
 use win32::Hwnd;
-use zones::{AddError, Hit, ZoneList};
+use zones::{AddError, Hit, RenameError, ZoneList};
 
 /// Appends an error/warning line to `skydial.log` next to the exe (and stderr). Errors are ignored.
 pub fn log_line(msg: &str) {
@@ -77,16 +79,35 @@ impl AddPanel {
     }
 }
 
+/// State of the settings window (the zone list editor and its add panel).
+#[derive(Default)]
+struct SettingsUi {
+    /// Row being renamed and its text so far; committed on Enter or focus loss.
+    editing: Option<(usize, String)>,
+    /// Row whose last rename was refused as a duplicate.
+    refused: Option<usize>,
+    panel: Option<AddPanel>,
+}
+
+fn settings_viewport_id() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("skydial.settings")
+}
+
 struct App {
     hwnd: Hwnd,
     tray: tray::Tray,
     rx: Receiver<String>,
     s: WindowSettings,
-    /// Last state written (or loaded); a difference means a save is due.
-    saved: Settings,
-    /// False until the first frame has finished initial placement.
-    settled: bool,
+    /// Decides when a save is due (never for load results alone).
+    persister: Persister,
+    /// Set when the user moved the window (or a display change pulled it back): only then is a
+    /// position-only difference worth saving. Automatic placement and resize clamps are not.
+    user_moved: bool,
     path: Option<PathBuf>,
+    /// Load problems shown in the banner until dismissed.
+    notices: Vec<String>,
+    settings_open: bool,
+    sui: SettingsUi,
     visible: bool,
     reapply_pin: bool,
     zones: ZoneList,
@@ -124,9 +145,10 @@ fn palette(t: TextColor) -> Palette {
 impl App {
     fn new(
         cc: &eframe::CreationContext<'_>,
-        settings: Settings,
+        startup: settings::Startup,
         path: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let settings::Startup { settings, notices } = startup;
         let hwnd: Hwnd = match cc.window_handle().map_err(|e| e.to_string())?.as_raw() {
             RawWindowHandle::Win32(h) => h.hwnd.get(),
             other => return Err(format!("unexpected window handle {other:?}")),
@@ -147,12 +169,17 @@ impl App {
             tray,
             rx,
             s,
-            saved: settings,
-            settled: false,
+            persister: Persister::default(),
+            user_moved: false,
             path,
+            notices,
+            settings_open: false,
+            sui: SettingsUi::default(),
             visible: true,
             reapply_pin: false,
-            zones: ZoneList::default(),
+            zones: ZoneList {
+                entries: settings.zones,
+            },
             panel: None,
             last_size: Vec2::ZERO,
             last_px: (0, 0),
@@ -198,6 +225,7 @@ impl App {
 
     /// Moves the window fully into its monitor's work area (it grows upward near the bottom).
     fn clamp_to_work(&mut self) {
+        self.user_moved = true;
         let Some(r) = win32::window_rect(self.hwnd) else {
             return;
         };
@@ -227,6 +255,7 @@ impl App {
 
     /// After a drag: remember the position, pulling it back if it ended up unusable.
     fn drag_ended(&mut self) {
+        self.user_moved = true;
         let Some(r) = win32::window_rect(self.hwnd) else {
             return;
         };
@@ -247,14 +276,10 @@ impl App {
     fn persist(&mut self) {
         let cur = Settings {
             window: self.s.clone(),
+            zones: self.zones.entries.clone(),
         };
-        if !self.settled {
-            // Initial placement is not a user change: do not write (or overwrite a bad file).
-            self.settled = true;
-            self.saved = cur;
-            return;
-        }
-        if cur == self.saved {
+        let moved = std::mem::take(&mut self.user_moved);
+        if !self.persister.due(&cur, moved) {
             return;
         }
         if let Some(p) = &self.path
@@ -262,7 +287,164 @@ impl App {
         {
             log_line(&format!("saving settings failed: {e}"));
         }
-        self.saved = cur;
+    }
+
+    /// Opens the settings window, or focuses it if it is already open. Works while the widget
+    /// is hidden: eframe then runs no ui pass unless asked, and the window is created by one.
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        if self.settings_open {
+            let id = settings_viewport_id();
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+        } else {
+            self.settings_open = true;
+        }
+        if !self.visible {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
+        ctx.request_repaint();
+    }
+
+    fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.sui = SettingsUi::default();
+    }
+
+    /// Runs the settings window (an immediate viewport, so it edits the live state directly).
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        // Explicitly opaque and decorated: child viewports inherit the root's transparency.
+        let builder = egui::ViewportBuilder::default()
+            .with_title("SkyDial Settings")
+            .with_inner_size([420.0, 520.0])
+            .with_min_inner_size([360.0, 300.0])
+            .with_decorations(true)
+            .with_resizable(true)
+            .with_transparent(false)
+            .with_taskbar(true);
+        let text0 = self.s.text;
+        let mut close = false;
+        ctx.show_viewport_immediate(settings_viewport_id(), builder, |ui, _class| {
+            close = ui.input(|i| i.viewport().close_requested());
+            self.settings_ui(ui);
+        });
+        if self.s.text != text0 {
+            self.tray.sync_text(self.s.text);
+        }
+        if close {
+            self.close_settings();
+            ctx.request_repaint();
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading("Time zones");
+                self.zones_section(ui);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.heading("Display");
+                ui.checkbox(&mut self.s.hour24, "24-hour");
+                ui.checkbox(&mut self.s.seconds, "Seconds");
+                ui.horizontal(|ui| {
+                    ui.label("Opacity");
+                    ui.add(egui::Slider::new(&mut self.s.opacity, 0..=100).suffix("%"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Text colour");
+                    ui.radio_value(&mut self.s.text, TextColor::Light, "Light");
+                    ui.radio_value(&mut self.s.text, TextColor::Dark, "Dark");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Text size");
+                    ui.add(
+                        egui::Slider::new(&mut self.s.text_size, TEXT_SIZE_MIN..=TEXT_SIZE_MAX)
+                            .suffix(" pt"),
+                    );
+                });
+            });
+        });
+    }
+
+    fn zones_section(&mut self, ui: &mut egui::Ui) {
+        if let Some(p) = &mut self.sui.panel {
+            if let PanelAction::Close = panel_ui(ui, p, &mut self.zones) {
+                self.sui.panel = None;
+            }
+            return;
+        }
+        if ui.button("Add time zone").clicked() {
+            self.sui.panel = Some(AddPanel::new());
+        }
+        if self.zones.entries.is_empty() {
+            ui.weak("No time zones yet.");
+        }
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let (mut remove, mut up, mut down) = (None, None, None);
+        let n = self.zones.entries.len();
+        for i in 0..n {
+            let Some(z) = self.zones.entries.get(i) else {
+                break;
+            };
+            let (shown, id) = (z.label.clone(), z.tz.name());
+            ui.horizontal(|ui| {
+                let mut text = match &self.sui.editing {
+                    Some((j, buf)) if *j == i => buf.clone(),
+                    _ => shown,
+                };
+                let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(150.0));
+                if r.changed() || r.gained_focus() {
+                    self.sui.editing = Some((i, text));
+                    self.sui.refused = None;
+                } else if r.lost_focus()
+                    && let Some((j, buf)) = self.sui.editing.take()
+                    && j == i
+                    && !esc
+                {
+                    // A blank label keeps the previous one (nothing changes).
+                    if self.zones.rename(i, &buf) == Err(RenameError::Duplicate) {
+                        self.sui.refused = Some(i);
+                    }
+                }
+                if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
+                    up = Some(i);
+                }
+                if ui
+                    .add_enabled(i + 1 < n, egui::Button::new("Down"))
+                    .clicked()
+                {
+                    down = Some(i);
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(i);
+                }
+            });
+            ui.weak(id);
+            if self.sui.refused == Some(i) {
+                ui.colored_label(
+                    Color32::from_rgb(255, 120, 120),
+                    "This zone already has that label.",
+                );
+            }
+            ui.add_space(4.0);
+        }
+        let changed = if let Some(i) = remove {
+            self.zones.remove(i);
+            true
+        } else if let Some(i) = up {
+            self.zones.move_up(i)
+        } else if let Some(i) = down {
+            self.zones.move_down(i)
+        } else {
+            false
+        };
+        if changed {
+            self.sui.editing = None;
+            self.sui.refused = None;
+        }
     }
 
     fn open_panel(&mut self) {
@@ -305,6 +487,13 @@ impl App {
                 self.tray.sync_pin(self.s.pin_mode);
             }
             Cmd::Lock => self.s.locked = self.tray.lock_checked(),
+            Cmd::ToggleLock => {
+                self.s.locked = !self.s.locked;
+                self.tray.sync_lock(self.s.locked);
+            }
+            Cmd::Hour24 => self.s.hour24 = !self.s.hour24,
+            Cmd::Seconds => self.s.seconds = !self.s.seconds,
+            Cmd::Remove(i) => self.zones.remove(i),
             Cmd::Text(c) => {
                 self.s.text = c;
                 self.tray.sync_text(c);
@@ -316,7 +505,7 @@ impl App {
                 // winit keeps its own WS_EX_TRANSPARENT/LAYERED state in sync this way.
                 ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(on));
             }
-            Cmd::Diagnostics => log_line(&win32::diagnostics(self.hwnd)),
+            Cmd::Settings => self.open_settings(ctx),
             Cmd::Exit => {
                 self.persist();
                 // Make sure a hidden window still processes the close request.
@@ -330,8 +519,13 @@ impl App {
     fn content_ui(&mut self, ui: &mut egui::Ui) -> f32 {
         let mut close_panel = false;
         let mut open_panel = false;
-        let mut width = CLOCK_W;
+        let scale = f32::from(self.s.text_size) / f32::from(TEXT_SIZE_DEFAULT);
+        let mut width = CLOCK_W * scale;
         let pal = palette(self.s.text);
+        let mut dismiss = false;
+        if !self.notices.is_empty() {
+            dismiss = notice_banner(ui, &self.notices);
+        }
         if let Some(p) = &mut self.panel {
             width = PANEL_W;
             match panel_ui(ui, p, &mut self.zones) {
@@ -353,16 +547,22 @@ impl App {
             };
             for z in &self.zones.entries {
                 let v = clock::view(z.tz, &z.label, now, &local, opts);
-                clock_row(ui, &v, &pal);
+                clock_row(ui, &v, &pal, scale);
             }
             ui.ctx()
                 .request_repaint_after(clock::next_redraw(now, opts));
+        }
+        if dismiss {
+            self.notices.clear();
         }
         if close_panel {
             self.close_panel();
         }
         if open_panel {
             self.open_panel();
+        }
+        if !self.notices.is_empty() {
+            width = width.max(CLOCK_W);
         }
         width
     }
@@ -384,18 +584,39 @@ fn shadow_text(ui: &mut egui::Ui, s: &str, size: f32, color: Color32, shadow: Co
     p.galley(rect.min, main, Color32::WHITE);
 }
 
-fn clock_row(ui: &mut egui::Ui, v: &clock::ClockView, pal: &Palette) {
+/// Dismissable notice banner (opaque, so readable at 0% opacity). True when x was clicked.
+fn notice_banner(ui: &mut egui::Ui, notices: &[String]) -> bool {
+    let mut dismiss = false;
+    egui::Frame::new()
+        .fill(Color32::from_rgb(90, 50, 20))
+        .corner_radius(6.0)
+        .inner_margin(6.0)
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                dismiss = ui.button("x").clicked();
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    for n in notices {
+                        ui.label(egui::RichText::new(n).color(Color32::WHITE).size(11.0));
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+    dismiss
+}
+
+fn clock_row(ui: &mut egui::Ui, v: &clock::ClockView, pal: &Palette, scale: f32) {
     ui.horizontal(|ui| {
-        shadow_text(ui, &v.label, 15.0, pal.main, pal.shadow);
+        shadow_text(ui, &v.label, 15.0 * scale, pal.main, pal.shadow);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            shadow_text(ui, &v.time, 20.0, pal.main, pal.shadow);
+            shadow_text(ui, &v.time, 20.0 * scale, pal.main, pal.shadow);
         });
     });
     ui.horizontal(|ui| {
         shadow_text(
             ui,
             &format!("{}  |  {}", v.date, v.offset),
-            11.0,
+            11.0 * scale,
             pal.dim,
             pal.shadow,
         );
@@ -406,7 +627,7 @@ fn clock_row(ui: &mut egui::Ui, v: &clock::ClockView, pal: &Palette) {
         };
         if let Some(m) = marker {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                shadow_text(ui, m, 11.0, pal.marker, pal.shadow);
+                shadow_text(ui, m, 11.0 * scale, pal.marker, pal.shadow);
             });
         }
     });
@@ -511,6 +732,9 @@ impl eframe::App for App {
         if ev & win32::EVT_DISPLAY != 0 {
             self.clamp_to_work();
         }
+        if ev & win32::EVT_SHOW != 0 {
+            self.set_visible(ctx, true);
+        }
         if ev & win32::EVT_RESUME != 0 {
             // Z order can be lost over sleep; make sure the clocks are redrawn at once.
             self.reapply_pin_mode();
@@ -532,6 +756,8 @@ impl eframe::App for App {
             self.reapply_pin_mode();
         }
         let ctx = ui.ctx().clone();
+        // First, so the widget below already shows what Settings just changed.
+        self.show_settings(&ctx);
         // A resize or DPI change: keep the window inside its monitor (not mid-drag).
         if !win32::moving()
             && let Some(r) = win32::window_rect(self.hwnd)
@@ -556,45 +782,23 @@ impl eframe::App for App {
             p.rect_filled(rect, 12.0, Color32::from_white_alpha(14));
         }
 
-        let mut remove = None;
-        let mut add = false;
-        let (lock0, text0) = (self.s.locked, self.s.text);
-        bg.context_menu(|ui| {
-            if ui.button("Add time zone").clicked() {
-                add = true;
-                ui.close();
+        if bg.secondary_clicked() {
+            let labels: Vec<String> = self.zones.entries.iter().map(|z| z.label.clone()).collect();
+            match tray::context_menu(&self.s, &labels) {
+                Ok(m) => {
+                    win32::show_context_menu(self.hwnd, &m);
+                    // Showing the menu takes the foreground; restore the pinned position.
+                    self.reapply_pin = true;
+                    ctx.request_repaint();
+                }
+                Err(e) => log_line(&format!("context menu failed: {e}")),
             }
-            ui.add_enabled_ui(!self.zones.entries.is_empty(), |ui| {
-                ui.menu_button("Remove", |ui| {
-                    for (i, z) in self.zones.entries.iter().enumerate() {
-                        if ui.button(&z.label).clicked() {
-                            remove = Some(i);
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            ui.checkbox(&mut self.s.hour24, "24-hour");
-            ui.checkbox(&mut self.s.seconds, "Seconds");
-            ui.checkbox(&mut self.s.locked, "Lock position");
-            ui.separator();
-            ui.radio_value(&mut self.s.text, TextColor::Light, "Light text");
-            ui.radio_value(&mut self.s.text, TextColor::Dark, "Dark text");
-        });
-        if self.s.locked != lock0 {
-            self.tray.sync_lock(self.s.locked);
-        }
-        if self.s.text != text0 {
-            self.tray.sync_text(self.s.text);
-        }
-        if let Some(i) = remove {
-            self.zones.remove(i);
-        }
-        if add {
-            self.open_panel();
         }
 
-        let mut size = (CLOCK_W, 0.0);
+        let mut size = (
+            CLOCK_W * f32::from(self.s.text_size) / f32::from(TEXT_SIZE_DEFAULT),
+            0.0,
+        );
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(PAD)), |ui| {
             let out = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -635,27 +839,33 @@ fn native_options(s: &WindowSettings) -> eframe::NativeOptions {
 }
 
 fn main() {
+    // A second copy asks the running one to show itself and exits.
+    if !win32::claim_single_instance() {
+        return;
+    }
     let path = settings::default_path();
-    let settings = match &path {
-        Some(p) => match settings::load(p) {
-            settings::Loaded::Ok(s) => s,
-            settings::Loaded::Missing => Settings::default(),
-            settings::Loaded::Bad(e) => {
-                log_line(&format!("settings file unusable, using defaults: {e}"));
-                Settings::default()
-            }
-        },
+    let startup = match &path {
+        Some(p) => {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+            settings::startup(p, &stamp)
+        }
         None => {
             log_line("APPDATA not set; settings will not be saved");
-            Settings::default()
+            settings::Startup {
+                settings: Settings::default(),
+                notices: Vec::new(),
+            }
         }
     };
-    let opts = native_options(&settings.window);
+    for n in &startup.notices {
+        log_line(n);
+    }
+    let opts = native_options(&startup.settings.window);
     let res = eframe::run_native(
         "SkyDial",
         opts,
         Box::new(move |cc| {
-            let app = App::new(cc, settings, path)
+            let app = App::new(cc, startup, path)
                 .inspect_err(|e| log_line(&format!("startup failed: {e}")))?;
             Ok(Box::new(app))
         }),
