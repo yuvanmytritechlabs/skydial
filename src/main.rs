@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod aliases;
+mod autostart;
 mod clock;
 mod placement;
 mod settings;
@@ -23,20 +24,27 @@ use tray::Cmd;
 use win32::Hwnd;
 use zones::{AddError, Hit, RenameError, ZoneList};
 
-/// Appends an error/warning line to `skydial.log` next to the exe (and stderr). Errors are ignored.
+/// The log file in the `SkyDial` folder of `%APPDATA%`, if `APPDATA` is set.
+fn log_path() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("APPDATA")?).join("SkyDial");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("skydial.log"))
+}
+
+/// Appends an error/warning line to the log (and stderr). Errors are ignored.
 pub fn log_line(msg: &str) {
     eprintln!("{msg}");
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(path) = log_path() else {
         return;
     };
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(exe.with_file_name("skydial.log"))
+        .open(path)
     {
         let _ = writeln!(f, "[{secs}] {msg}");
     }
@@ -89,6 +97,37 @@ struct SettingsUi {
     panel: Option<AddPanel>,
 }
 
+/// egui's default fonts with Segoe UI (from `%WINDIR%\Fonts`) first in the proportional family.
+/// None, with a log line, when the file can't be read: egui's own font is used then.
+fn segoe_fonts() -> Option<egui::FontDefinitions> {
+    let Some(windir) = std::env::var_os("WINDIR") else {
+        log_line("warning: WINDIR is not set; using the default font");
+        return None;
+    };
+    let path = PathBuf::from(windir).join("Fonts").join("segoeui.ttf");
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            log_line(&format!(
+                "warning: {} not loaded ({e}); using the default font",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "segoeui".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_owned(data)),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "segoeui".to_owned());
+    Some(fonts)
+}
+
 fn settings_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("skydial.settings")
 }
@@ -110,6 +149,8 @@ struct App {
     sui: SettingsUi,
     visible: bool,
     reapply_pin: bool,
+    /// Start with Windows, as last read from or written to the registry.
+    autostart: bool,
     zones: ZoneList,
     panel: Option<AddPanel>,
     last_size: Vec2,
@@ -163,7 +204,11 @@ impl App {
         }
         // Panel and menus assume light text on a dark surface whatever the system theme.
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let (tray, rx) = tray::Tray::new(cc.egui_ctx.clone(), &s)?;
+        if let Some(f) = segoe_fonts() {
+            cc.egui_ctx.set_fonts(f);
+        }
+        let autostart = autostart::is_enabled();
+        let (tray, rx) = tray::Tray::new(cc.egui_ctx.clone(), &s, autostart)?;
         let mut app = App {
             hwnd,
             tray,
@@ -177,6 +222,7 @@ impl App {
             sui: SettingsUi::default(),
             visible: true,
             reapply_pin: false,
+            autostart,
             zones: ZoneList {
                 entries: settings.zones,
             },
@@ -346,6 +392,13 @@ impl App {
                 self.zones_section(ui);
                 ui.add_space(8.0);
                 ui.separator();
+                ui.heading("General");
+                let mut on = self.autostart;
+                if ui.checkbox(&mut on, "Start with Windows").changed() {
+                    self.set_autostart(on);
+                }
+                ui.add_space(8.0);
+                ui.separator();
                 ui.heading("Display");
                 ui.checkbox(&mut self.s.hour24, "24-hour");
                 ui.checkbox(&mut self.s.seconds, "Seconds");
@@ -463,6 +516,30 @@ impl App {
         }
     }
 
+    /// Writes the Run entry, then re-reads the registry so the tray check mark and the Settings
+    /// checkbox show what is really stored (also when the write failed).
+    fn set_autostart(&mut self, on: bool) {
+        if let Err(e) = autostart::set(on) {
+            log_line(&format!("start with Windows failed: {e}"));
+        }
+        self.autostart = autostart::is_enabled();
+        self.tray.sync_startup(self.autostart);
+    }
+
+    /// Native context menu at the cursor.
+    fn show_context_menu(&mut self, ctx: &egui::Context) {
+        let labels: Vec<String> = self.zones.entries.iter().map(|z| z.label.clone()).collect();
+        match tray::context_menu(&self.s, &labels) {
+            Ok(m) => {
+                win32::show_context_menu(self.hwnd, &m);
+                // Showing the menu takes the foreground; restore the pinned position.
+                self.reapply_pin = true;
+                ctx.request_repaint();
+            }
+            Err(e) => log_line(&format!("context menu failed: {e}")),
+        }
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, v: bool) {
         self.visible = v;
         // Goes through winit so its visible flag stays in sync; pin is re-applied next frame.
@@ -506,6 +583,10 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(on));
             }
             Cmd::Settings => self.open_settings(ctx),
+            Cmd::Startup => {
+                let on = self.tray.startup_checked();
+                self.set_autostart(on);
+            }
             Cmd::Exit => {
                 self.persist();
                 // Make sure a hidden window still processes the close request.
@@ -732,6 +813,9 @@ impl eframe::App for App {
         if ev & win32::EVT_DISPLAY != 0 {
             self.clamp_to_work();
         }
+        if ev & win32::EVT_CONTEXT != 0 {
+            self.show_context_menu(ctx);
+        }
         if ev & win32::EVT_SHOW != 0 {
             self.set_visible(ctx, true);
         }
@@ -782,19 +866,6 @@ impl eframe::App for App {
             p.rect_filled(rect, 12.0, Color32::from_white_alpha(14));
         }
 
-        if bg.secondary_clicked() {
-            let labels: Vec<String> = self.zones.entries.iter().map(|z| z.label.clone()).collect();
-            match tray::context_menu(&self.s, &labels) {
-                Ok(m) => {
-                    win32::show_context_menu(self.hwnd, &m);
-                    // Showing the menu takes the foreground; restore the pinned position.
-                    self.reapply_pin = true;
-                    ctx.request_repaint();
-                }
-                Err(e) => log_line(&format!("context menu failed: {e}")),
-            }
-        }
-
         let mut size = (
             CLOCK_W * f32::from(self.s.text_size) / f32::from(TEXT_SIZE_DEFAULT),
             0.0,
@@ -809,11 +880,17 @@ impl eframe::App for App {
                 .show(ui, |ui| self.content_ui(ui));
             size = (out.inner, out.content_size.y);
         });
-        // Height cap: the current monitor's work area, converted to points.
-        let max_h = win32::window_rect(self.hwnd)
+        // Size cap: the current monitor's work area, converted to points.
+        let ppp = ctx.pixels_per_point();
+        let (max_w, max_h) = win32::window_rect(self.hwnd)
             .and_then(win32::work_area_nearest)
-            .map_or(800.0, |w| w.height() as f32 / ctx.pixels_per_point() - 20.0);
-        let want = Vec2::new(size.0 + 2.0 * PAD.x, (size.1 + 2.0 * PAD.y).min(max_h));
+            .map_or((1200.0, 800.0), |w| {
+                (w.width() as f32 / ppp, w.height() as f32 / ppp - 20.0)
+            });
+        let want = Vec2::new(
+            (size.0 + 2.0 * PAD.x).min(max_w),
+            (size.1 + 2.0 * PAD.y).min(max_h),
+        );
         if want != self.last_size {
             self.last_size = want;
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));

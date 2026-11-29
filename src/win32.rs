@@ -15,6 +15,10 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromPoint, MonitorFromRect,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -24,8 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterWindowMessageW, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WINDOWPOS,
     WM_DISPLAYCHANGE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEACTIVATE, WM_NCDESTROY,
-    WM_POWERBROADCAST, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_TIMECHANGE, WM_WINDOWPOSCHANGING,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_TIMECHANGE,
+    WM_WINDOWPOSCHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use windows::core::w;
@@ -43,6 +47,8 @@ pub const EVT_DISPLAY: u32 = 4;
 pub const EVT_TIME: u32 = 8;
 /// A second instance asked this one to show itself.
 pub const EVT_SHOW: u32 = 16;
+/// Right mouse button released over the widget (open the context menu).
+pub const EVT_CONTEXT: u32 = 32;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// While set (add panel open) the Desktop hooks let the window activate and rise.
@@ -139,6 +145,9 @@ unsafe extern "system" fn subclass_proc(
         }
         WM_TIMECHANGE | WM_SETTINGCHANGE => post_event(EVT_TIME),
         WM_DISPLAYCHANGE => post_event(EVT_DISPLAY),
+        // Seen here rather than through egui, which loses the pointer after a native menu closes
+        // and gives child widgets (the empty-state button) the click.
+        WM_RBUTTONUP => post_event(EVT_CONTEXT),
         _ => {}
     }
     if current_mode() == PinMode::Desktop && !INTERACTIVE.load(Ordering::SeqCst) {
@@ -338,4 +347,86 @@ pub fn primary_work_area() -> Option<Rect> {
 pub fn window_dpi(hwnd: Hwnd) -> u32 {
     // SAFETY: read-only query on our own window.
     unsafe { GetDpiForWindow(hw(hwnd)) }
+}
+
+const RUN_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_NAME: windows::core::PCWSTR = w!("SkyDial");
+
+/// Current user's Run-key value `SkyDial`, if present.
+pub fn run_value_get() -> Option<String> {
+    let mut bytes = 0u32;
+    // SAFETY: valid static wide strings; no data pointer, so only the size is returned.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_NAME,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut bytes),
+        )
+    };
+    if r.0 != 0 || bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut size = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is valid for `size` bytes, and both outlive the call.
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            RUN_NAME,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if r.0 != 0 {
+        return None;
+    }
+    let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+fn open_run_key() -> Result<HKEY, String> {
+    let mut key = HKEY::default();
+    // SAFETY: valid static wide string and a valid out-pointer to a local.
+    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key) }
+        .ok()
+        .map_err(err)?;
+    Ok(key)
+}
+
+/// Writes the Run-key value `SkyDial` for the current user (no admin rights needed).
+pub fn run_value_set(value: &str) -> Result<(), String> {
+    let key = open_run_key()?;
+    let wide: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: reinterprets a valid u16 slice as bytes of twice the length (u8 has no alignment).
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+    // SAFETY: `key` was just opened with KEY_SET_VALUE; the name is a static wide string and
+    // `bytes` is valid for the call.
+    let r = unsafe { RegSetValueExW(key, RUN_NAME, None, REG_SZ, Some(bytes)) };
+    // SAFETY: closing the handle opened above, exactly once.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    r.ok().map_err(err)
+}
+
+/// Removes the Run-key value `SkyDial`. A value that is already absent counts as success.
+pub fn run_value_delete() -> Result<(), String> {
+    let key = open_run_key()?;
+    // SAFETY: `key` was just opened with KEY_SET_VALUE; the name is a static wide string.
+    let r = unsafe { RegDeleteValueW(key, RUN_NAME) };
+    // SAFETY: closing the handle opened above, exactly once.
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if r == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    r.ok().map_err(err)
 }

@@ -27,3 +27,15 @@ The M3 tray menu follows the spec list exactly. The M0/M2 diagnostics item and `
 
 ## D6 — Right-click menu is native (M3, 2026-11-29)
 egui popups are clipped to the small widget window, so the right-click menu uses a native popup menu, the same mechanism the tray menu uses.
+
+## D7 — RAM target accepted as not met (M4, 2026-11-29)
+Measured on the release build with 5 zones, 60 s idle: working set 79–86 MB, private about 45 MB. Idle CPU about 0.1–0.2% of one core, which meets its target.
+
+Most of the working set is the Intel OpenGL driver (igc64.dll and others), which is mapped into the process when the GL context is created.
+
+Options considered:
+- Working-set trimming: rejected, because it only changes the number Task Manager shows.
+- wgpu: worse, at 124 MB.
+- A direct Win32 layered renderer: a large rewrite.
+
+**The user chose to accept the figures as is.**

@@ -24,6 +24,7 @@ pub enum Cmd {
     ToggleLock,
     Remove(usize),
     Settings,
+    Startup,
     Exit,
 }
 
@@ -38,6 +39,7 @@ pub fn parse(id: &str) -> Option<Cmd> {
         "text_dark" => Cmd::Text(TextColor::Dark),
         "click_through" => Cmd::ClickThrough,
         "settings" => Cmd::Settings,
+        "startup" => Cmd::Startup,
         "exit" => Cmd::Exit,
         "hour24" => Cmd::Hour24,
         "seconds" => Cmd::Seconds,
@@ -58,6 +60,7 @@ pub struct Tray {
     text: [(TextColor, CheckMenuItem); 2],
     lock: CheckMenuItem,
     click_through: CheckMenuItem,
+    startup: CheckMenuItem,
 }
 
 impl Tray {
@@ -65,6 +68,7 @@ impl Tray {
     pub fn new(
         ctx: eframe::egui::Context,
         initial: &WindowSettings,
+        startup_on: bool,
     ) -> Result<(Tray, Receiver<String>), String> {
         let (tx, rx) = channel();
         MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
@@ -122,6 +126,8 @@ impl Tray {
             initial.click_through,
             None,
         );
+        let startup =
+            CheckMenuItem::with_id("startup", "Start with Windows", true, startup_on, None);
         let settings = MenuItem::with_id("settings", "Settings\u{2026}", true, None);
         let exit = MenuItem::with_id("exit", "Exit", true, None);
         let menu = Menu::new();
@@ -134,6 +140,7 @@ impl Tray {
             &op_menu,
             &text_menu,
             &settings,
+            &startup,
             &PredefinedMenuItem::separator(),
             &exit,
         ]))?;
@@ -152,6 +159,7 @@ impl Tray {
                 text,
                 lock,
                 click_through,
+                startup,
             },
             rx,
         ))
@@ -176,6 +184,14 @@ impl Tray {
 
     pub fn lock_checked(&self) -> bool {
         self.lock.is_checked()
+    }
+
+    pub fn sync_startup(&self, on: bool) {
+        self.startup.set_checked(on);
+    }
+
+    pub fn startup_checked(&self) -> bool {
+        self.startup.is_checked()
     }
 
     pub fn click_through_checked(&self) -> bool {
@@ -245,6 +261,7 @@ mod tests {
         assert_eq!(parse("lock"), Some(Cmd::Lock));
         assert_eq!(parse("text_dark"), Some(Cmd::Text(TextColor::Dark)));
         assert_eq!(parse("settings"), Some(Cmd::Settings));
+        assert_eq!(parse("startup"), Some(Cmd::Startup));
         assert_eq!(parse("rm_2"), Some(Cmd::Remove(2)));
         assert_eq!(parse("rm_x"), None);
         assert_eq!(parse("hour24"), Some(Cmd::Hour24));
