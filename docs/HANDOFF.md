@@ -4,7 +4,8 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 
 ## Status
 - **M0 CLOSED** 2026-11-29: all manual checks pass on both builds. Decisions in `docs/DECISIONS.md` (glow; documented HWND_BOTTOM; WorkerW + wgpu removed in M2).
-- **M1: implemented, validator PASS (round 1), committed `a1b86ac`; focus fix `73921f7` (validator PASS). Waiting on the user's manual checks** (checklist below). Brief: `docs/M1_BRIEF.md`.
+- **M1 CLOSED** 2026-11-29: all manual checks pass (`a1b86ac`, focus fix `73921f7`).
+- **M2: brief `docs/M2_BRIEF.md` written, awaiting user approval.** Carry-overs below are folded into it.
 
 ## Next steps
 1. Get the user's M1 manual results; on failures, send them to `implementer`, re-validate.
