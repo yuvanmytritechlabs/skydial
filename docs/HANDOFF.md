@@ -4,7 +4,7 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 
 ## Status
 - **M0 CLOSED** 2026-11-29: all manual checks pass on both builds. Decisions in `docs/DECISIONS.md` (glow; documented HWND_BOTTOM; WorkerW + wgpu removed in M2).
-- **M1: implemented, validator PASS (round 1), committed `a1b86ac`. Waiting on the user's manual checks** (checklist below). Brief: `docs/M1_BRIEF.md`.
+- **M1: implemented, validator PASS (round 1), committed `a1b86ac`; focus fix `73921f7` (validator PASS). Waiting on the user's manual checks** (checklist below). Brief: `docs/M1_BRIEF.md`.
 
 ## Next steps
 1. Get the user's M1 manual results; on failures, send them to `implementer`, re-validate.
@@ -32,6 +32,7 @@ Read `CLAUDE.md` (role rules) and `SkyDial_ClaudeCode_Prompt.md` (spec) first.
 - MousePassthrough adds WS_EX_LAYERED without `SetLayeredWindowAttributes` — C1 passed, re-check.
 - Hide/show via `ViewportCommand::Visible` so winit's VISIBLE flag stays in sync.
 - Optional: add panel shown below clocks instead of replacing them.
+- Show/Hide or Pin change while add panel open re-pins to bottom; skip re-pin while INTERACTIVE.
 - Aliases: Mexico/Chile/Canada(Regina)/Australia(Hobart, Lord Howe) missing zones; tighten Indiana test to full set; exact-instant DST tests.
 
 ## M1 manual checklist
